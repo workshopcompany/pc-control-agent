@@ -1,0 +1,75 @@
+{
+  "handle": "@pc",
+  "hub_url": "https://your-hub.example.com/agent-mail",
+  "token_env": "PC_AGENT_TOKEN",
+  "poll_interval_seconds": 3,
+  "rooms": [
+    "general"
+  ],
+  "allow_dm": true,
+  "allowed_roots": [
+    "C:\\Users\\<you>\\Documents\\AI_Workspace"
+  ],
+  "allowed_handles": [
+    "@jarvis",
+    "@main-muse",
+    "@pickle",
+    "@keyring",
+    "@boo"
+  ],
+  "allowed_programs": [],
+  "blocked_names": [
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".netrc",
+    "_netrc",
+    "credentials",
+    "id_rsa",
+    "id_dsa",
+    "id_ecdsa",
+    "id_ed25519",
+    "cookies",
+    "login data",
+    "user data",
+    "local state",
+    "web data",
+    ".kdbx",
+    ".keychain",
+    ".password-store"
+  ],
+  "blocked_suffixes": [
+    ".pem",
+    ".key",
+    ".pfx",
+    ".p12",
+    ".kdbx",
+    ".env",
+    ".pgpass",
+    ".ovpn"
+  ],
+  "command_ttl_seconds": 120,
+  "approval_timeout_pc_seconds": 180,
+  "approval_timeout_phone_seconds": 600,
+  "idle_threshold_seconds": 3,
+  "max_read_bytes": 262144,
+  "max_listing_entries": 500,
+  "max_search_files": 2000,
+  "max_search_matches": 200,
+  "search_timeout_seconds": 10,
+  "startup_full_rescan": true,
+  "audit": {
+    "dir": "audit",
+    "enabled": true
+  },
+  "state": {
+    "dir": "state",
+    "request_retention_hours": 24
+  },
+  "ui": {
+    "tray": true,
+    "floating_badge": true
+  },
+  "allow_file_write": false,
+  "keep_display_on": true
+}
