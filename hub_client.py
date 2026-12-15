@@ -58,7 +58,8 @@ class UrllibTransport:
         self.timeout = timeout
 
     def request(self, method: str, path: str, *, data: Optional[bytes] = None,
-                headers: Optional[dict] = None) -> tuple[int, bytes]:
+                headers: Optional[dict] = None,
+                timeout: Optional[float] = None) -> tuple[int, bytes]:
         url = self.base_url + path
         req = urllib.request.Request(url, data=data, method=method)
         req.add_header("Authorization", "Bearer " + self._token)
@@ -66,7 +67,7 @@ class UrllibTransport:
         for key, value in (headers or {}).items():
             req.add_header(key, value)
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            with urllib.request.urlopen(req, timeout=timeout or self.timeout) as resp:
                 return resp.status, resp.read()
         except urllib.error.HTTPError as exc:  # 4xx/5xx
             body = b""
@@ -113,6 +114,25 @@ class HubClient:
             return json.loads(raw.decode("utf-8"))
         except ValueError as exc:
             raise HubError("허브 응답이 JSON 이 아닙니다(%s): %s" % (status, raw[:200])) from exc
+
+    # -- PC 직접 채널 (v1.25) -------------------------------------------
+    def pc_next(self, wait_seconds: float = 15.0) -> Optional[dict]:
+        """롱폴링으로 다음 명령 1건을 받는다. 없으면 None."""
+        data = None
+        status, raw = self.transport.request(
+            "GET", "/v1/pc/next?wait=%s" % float(wait_seconds),
+            timeout=float(wait_seconds) + 10.0)
+        payload = json.loads(raw.decode("utf-8")) if raw else {}
+        return payload.get("command")
+
+    def pc_post_result(self, request_id: str, result: dict,
+                       attachments: Optional[list] = None) -> dict:
+        return self._json("POST", "/v1/pc/result",
+                          {"request_id": request_id, "result": result,
+                           "attachments": attachments or []})
+
+    def pc_status(self) -> dict:
+        return self._json("GET", "/v1/pc/status")
 
     # -- 엔드포인트 ------------------------------------------------------
     def handles(self) -> list[dict]:
@@ -468,6 +488,26 @@ def _ok_message(request: CommandRequest, data: dict) -> str:
         return "프로그램 실행: %s (pid %s)" % (data.get("program"), data.get("pid"))
     if request.command == "ui_click":
         return "클릭: %s" % data.get("clicked")
+    if request.command == "ui_click_at":
+        at = data.get("clicked_at") or [None, None]
+        return "좌표 클릭 전송: (%s, %s) %s 기준 — 반영 여부는 캡처로 확인" \
+            % (at[0], at[1], data.get("relative_to"))
+    if request.command == "ui_scroll_at":
+        at = data.get("scrolled_at") or [None, None]
+        names = {"down": "아래", "up": "위", "left": "왼쪽", "right": "오른쪽"}
+        return "좌표 휠 스크롤 전송: (%s, %s) %s %s칸 — 반영 여부는 캡처로 확인" \
+            % (at[0], at[1], names.get(data.get("direction"),
+                                       data.get("direction")),
+               data.get("amount"))
+    if request.command == "ui_file_dialog":
+        if data.get("action") == "inspect":
+            return "파일 대화상자 확인: %s" % data.get("dialog_title")
+        if data.get("dialog_closed"):
+            return "파일 대화상자 %s 완료 (닫힘 확인): %s" % (
+                "취소" if data.get("action") == "cancel" else "열기",
+                data.get("path") or data.get("dialog_title"))
+        return "파일 대화상자 조작 전송 — 닫힘 미확인, 캡처로 확인 필요: %s" \
+            % (data.get("path") or data.get("dialog_title"))
     if request.command == "ui_type":
         return "%s 에 %d자 입력" % (data.get("typed_into"), data.get("length", 0))
     if request.command == "ui_read":

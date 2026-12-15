@@ -1,11 +1,13 @@
-"""v1 동사 구현 — run_program / ui_tree / ui_read / ui_click / ui_type / ui_key / ui_scroll / ui_tabs / screenshot.
+"""v1 동사 구현 — run_program / ui_tree / ui_read / ui_click / ui_click_at / ui_scroll_at / ui_file_dialog / ui_type / ui_key / ui_scroll / ui_tabs / screenshot.
 
-원칙 (Owner 결정 2026-12-13):
+원칙 (Owner 결정 2026-12-13, ui_click_at 은 2026-12-14 추가):
 - 프로그램 실행은 가능하되 **실행 전 반드시 사용자 승인** (등급 approve).
 - 허용 프로그램: 우선 모두 허용, 시작 시 UI에서 선택. `allowed_programs` 가
   비어 있으면 전부 허용(승인은 여전히 필수), 채워져 있으면 목록 안만 허용.
-- 화면 조작은 UIA(Windows UI Automation) 기본, 캡처 없음. 커서를 움직이지
-  않는 invoke/set_value 우선, 좌표 클릭은 쓰지 않는다.
+- 화면 조작은 UIA(Windows UI Automation) 기본. 커서를 움직이지 않는
+  invoke/set_value 우선. InvokePattern 없는 요소(유튜브 채널 행 같은
+  일반 div)는 `ui_click_at` 좌표 클릭으로: 대상 창에 WM_LBUTTONDOWN/UP 을
+  PostMessage 로 직접 보내고, 실제 마우스 커서는 움직이지 않는다.
 - 셸 없음: subprocess shell=False, 인자는 문자열 리스트만. 셸 인터프리터
   (cmd/powershell 등)는 목록 허용과 무관하게 거부한다 — 자유 셸 금지 원칙.
 
@@ -59,6 +61,159 @@ DEFAULT_SCROLL_AMOUNT = 3
 #: ui_tabs 제한 (탭 제목/URL 부분 일치 검색어 길이, 한 번에 모으는 탭 수)
 MAX_TAB_QUERY_LEN = 500
 MAX_TABS = 200
+
+#: ui_click_at 제한 (좌표 클릭, Owner 2026-12-14)
+#: relative_to="window" 면 스크린샷 픽셀 = 창 왼쪽 위 기준 좌표,
+#: "screen" 이면 화면 절대 좌표. 창을 지정하면 기본 window, 아니면 screen.
+CLICK_AT_RELATIVE = {"window", "screen"}
+CLICK_AT_BUTTONS = {"left", "right"}
+MAX_CLICK_COORD = 32767  # lParam 16비트 부호 있는 좌표 범위
+
+# PostMessage 마우스 메시지 (실제 커서는 움직이지 않는다)
+WM_MOUSEMOVE = 0x0200
+WM_LBUTTONDOWN, WM_LBUTTONUP = 0x0201, 0x0202
+WM_RBUTTONDOWN, WM_RBUTTONUP = 0x0204, 0x0205
+WM_MOUSEWHEEL, WM_MOUSEHWHEEL = 0x020A, 0x020E
+MK_LBUTTON, MK_RBUTTON = 0x0001, 0x0002
+WHEEL_DELTA = 120  # 휠 1칸
+
+
+def _wheel_message(direction: str) -> tuple:
+    """방향 → (메시지, 1칸 delta). WM_MOUSEWHEEL 양수=위, 음수=아래.
+    WM_MOUSEHWHEEL 양수=오른쪽, 음수=왼쪽."""
+    return {
+        "down": (WM_MOUSEWHEEL, -WHEEL_DELTA),
+        "up": (WM_MOUSEWHEEL, WHEEL_DELTA),
+        "right": (WM_MOUSEHWHEEL, WHEEL_DELTA),
+        "left": (WM_MOUSEHWHEEL, -WHEEL_DELTA),
+    }[direction]
+
+
+def _pack_lparam(x: int, y: int) -> int:
+    """클라이언트 좌표를 WM_*BUTTON lParam 으로 패킹 (각 16비트)."""
+    return ((int(y) & 0xFFFF) << 16) | (int(x) & 0xFFFF)
+
+
+def _click_messages(button: str) -> list:
+    """버튼별 (메시지, wParam) 순서 — move → down → up."""
+    if button == "right":
+        return [(WM_MOUSEMOVE, 0), (WM_RBUTTONDOWN, MK_RBUTTON),
+                (WM_RBUTTONUP, 0)]
+    return [(WM_MOUSEMOVE, 0), (WM_LBUTTONDOWN, MK_LBUTTON),
+            (WM_LBUTTONUP, 0)]
+
+
+def _click_at_screen_point(x: int, y: int, relative_to: str,
+                           window_rect) -> list:
+    """클릭 좌표를 화면 절대 좌표로 변환하고 창 범위 안인지 검증한다.
+
+    window_rect=(left, top, right, bottom). 창 밖 좌표는 거부한다 —
+    화면 밖/다른 창 요소를 눌러놓고 성공으로 보고하는 일을 막기 위해서다.
+    """
+    left, top, right, bottom = (int(v) for v in window_rect)
+    if relative_to == "window":
+        sx, sy = left + int(x), top + int(y)
+    else:
+        sx, sy = int(x), int(y)
+    if not (left <= sx < right and top <= sy < bottom):
+        raise FSError(
+            "클릭 좌표(%d, %d, %s 기준 → 화면 %d, %d)가 창 범위"
+            "(%d, %d)-(%d, %d) 밖입니다. 스크린샷 좌표인지 화면 좌표인지"
+            "(relative_to)와 창 지정을 확인하세요."
+            % (x, y, relative_to, sx, sy, left, top, right, bottom),
+            "UI_CLICK_FAILED")
+    return [sx, sy]
+
+
+#: 파일 선택 대화상자 (Owner 2026-12-14 추가 수정)
+#: 크롬 업로드의 네이티브 "열기" 대화상자는 클래스 #32770 인 별도 최상위
+#: 창이라 UIA Desktop.window(title_re=...) 검색에서 빠지는 경우가 있어
+#: ui_tree window_title="열기" 가 UI_ELEMENT_NOT_FOUND 로 실패했다
+#: (단톡방 #3688/#3689). Win32 EnumWindows 로 직접 열거해 찾는다.
+FILE_DIALOG_CLASS = "#32770"
+FILE_DIALOG_TITLES = {
+    "열기", "open", "파일 열기", "파일 선택", "select file", "choose file",
+    "파일 업로드", "upload", "업로드", "다른 이름으로 저장", "save as",
+}
+FILE_DIALOG_ACTIONS = {"open", "cancel", "inspect"}
+MAX_FILE_DIALOG_TIMEOUT = 30
+MAX_FILE_DIALOG_PATH = 1024
+# 공통 파일 대화상자 컨트롤 ID: 파일 이름 콤보 1148, 열기 IDOK, 취소 IDCANCEL
+DLG_FILENAME_ID = 1148
+DLG_OK_ID = 1
+DLG_CANCEL_ID = 2
+WM_SETTEXT = 0x000C
+WM_COMMAND = 0x0111
+BM_CLICK = 0x00F5
+
+
+def _is_file_dialog_window(win: dict) -> bool:
+    title = str(win.get("title") or "").strip().lower()
+    return (win.get("class_name") == FILE_DIALOG_CLASS
+            or title in FILE_DIALOG_TITLES)
+
+
+def _pick_file_dialog(windows: list, window_title=None,
+                      window_handle=None) -> Optional[dict]:
+    # 열거된 최상위 창 목록에서 파일 대화상자 하나를 고른다.
+    # EnumWindows 순서는 z-order(맨 앞부터)라 모달 대화상자가 먼저 온다.
+    # window_handle 지정 시 그 창만, window_title 지정 시 부분 일치 중
+    # 대화상자 클래스/정확 제목 우선, 미지정 시 #32770·알려진 제목만.
+    cands = [w for w in windows if w.get("visible") is not False]
+    if window_handle:
+        for w in cands:
+            if int(w.get("handle") or 0) == int(window_handle):
+                return w
+        return None
+    if window_title:
+        needle = str(window_title).strip().lower()
+        cands = [w for w in cands
+                 if needle in str(w.get("title") or "").lower()]
+    else:
+        cands = [w for w in cands if _is_file_dialog_window(w)]
+    if not cands:
+        return None
+
+    def score(w):
+        title = str(w.get("title") or "").strip().lower()
+        return (
+            0 if title in FILE_DIALOG_TITLES else 1,
+            0 if w.get("class_name") == FILE_DIALOG_CLASS else 1,
+            0 if window_title and title == str(window_title).strip().lower()
+            else 1,
+        )
+    # 동점이면 열거 순서(z-order 맨 앞) 유지
+    return sorted(cands, key=score)[0]
+
+
+def _file_dialog_args(args: dict) -> dict:
+    # ui_file_dialog 인자 검증·정규화.
+    action = str(args.get("action") or "open").strip().lower()
+    if action not in FILE_DIALOG_ACTIONS:
+        raise FSError("action 은 open/cancel/inspect 중 하나여야 합니다: %s"
+                      % action, "UNKNOWN_COMMAND")
+    path = args.get("path")
+    if action == "open":
+        if not isinstance(path, str) or not path.strip() \
+                or len(path) > MAX_FILE_DIALOG_PATH \
+                or "\x00" in path or "\n" in path or "\r" in path:
+            raise FSError("path(선택할 파일 전체 경로)가 필요합니다.",
+                          "UNKNOWN_COMMAND")
+        path = path.strip()
+    elif path is not None and not isinstance(path, str):
+        raise FSError("path 는 문자열이어야 합니다.", "UNKNOWN_COMMAND")
+    timeout = args.get("timeout_seconds", 5)
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) \
+            or not 0 <= timeout <= MAX_FILE_DIALOG_TIMEOUT:
+        raise FSError("timeout_seconds 는 0~%d 숫자여야 합니다."
+                      % MAX_FILE_DIALOG_TIMEOUT, "UNKNOWN_COMMAND")
+    submit = args.get("submit", True)
+    if not isinstance(submit, bool):
+        raise FSError("submit 은 true/false 여야 합니다.", "UNKNOWN_COMMAND")
+    return {"path": path, "action": action,
+            "window_title": args.get("window_title"),
+            "window_handle": args.get("window_handle"),
+            "timeout_seconds": timeout, "submit": submit}
 
 
 def _tab_matches(tab: dict, title_contains=None, url_contains=None) -> bool:
@@ -327,6 +482,29 @@ class FakeUIABackend:
         self.actions.append(("click", node.get("name")))
         return {"clicked": node.get("name"), "center": [120, 80]}
 
+    # 가짜 창 범위 (ui_click_at 범위 검증용). 테스트에서 바꿀 수 있다.
+    window_rect = (0, 0, 1920, 1080)
+
+    def click_at(self, x, y, window_title=None, window_handle=None,
+                 relative_to="window", button="left") -> dict:
+        screen = _click_at_screen_point(x, y, relative_to, self.window_rect)
+        self.actions.append(("click_at", x, y, button, relative_to))
+        return {"clicked_at": [x, y], "center": screen, "button": button,
+                "relative_to": relative_to, "method": "post_message_click",
+                "window": window_title or self.tree.get("name"),
+                "sent": True, "verified": False}
+
+    def scroll_at(self, x, y, direction="down",
+                  amount=DEFAULT_SCROLL_AMOUNT, window_title=None,
+                  window_handle=None, relative_to="window") -> dict:
+        screen = _click_at_screen_point(x, y, relative_to, self.window_rect)
+        self.actions.append(("scroll_at", x, y, direction, amount))
+        return {"scrolled_at": [x, y], "center": screen,
+                "direction": direction, "amount": amount,
+                "relative_to": relative_to, "method": "post_message_wheel",
+                "window": window_title or self.tree.get("name"),
+                "sent": True, "verified": False}
+
     def type_text(self, text, name=None, automation_id=None, control_type=None,
                   window_title=None, window_handle=None, append=False, near_text=None, nth=None) -> dict:
         node = self._find_near(name, automation_id, control_type, near_text, nth)
@@ -380,6 +558,41 @@ class FakeUIABackend:
                 "center": [120, 40] if selected else None}
 
 
+    # 가짜 파일 대화상자. None 이면 기본 "열기" 대화상자가 있는 것으로,
+    # False 면 없는 것으로 흉내 낸다 (테스트에서 주입).
+    file_dialog_data = None
+
+    def file_dialog(self, path=None, action="open", window_title=None,
+                    window_handle=None, timeout_seconds=5,
+                    submit=True) -> dict:
+        dlg = self.file_dialog_data
+        if dlg is False:
+            raise FSError("파일 선택 대화상자를 찾을 수 없습니다. "
+                          "파일 선택 버튼을 먼저 눌렀는지 확인하세요.",
+                          "UI_ELEMENT_NOT_FOUND")
+        dlg = dlg or {"title": "열기", "handle": 2002,
+                      "class_name": FILE_DIALOG_CLASS}
+        self.actions.append(("file_dialog", action, path))
+        data = {"action": action, "path": path,
+                "dialog_title": dlg.get("title"),
+                "dialog_handle": dlg.get("handle"),
+                "class_name": dlg.get("class_name"),
+                "method": "fake", "center": [640, 400]}
+        if action == "inspect":
+            data.update({"controls": [
+                {"id": DLG_FILENAME_ID, "class_name": "ComboBox",
+                 "text": ""},
+                {"id": DLG_OK_ID, "class_name": "Button", "text": "열기"},
+                {"id": DLG_CANCEL_ID, "class_name": "Button",
+                 "text": "취소"}],
+                "dialog_closed": False, "verified": True})
+            return data
+        data.update({"filled": action == "open",
+                     "submitted": bool(submit),
+                     "dialog_closed": bool(submit),
+                     "verified": bool(submit)})
+        return data
+
     def screenshot(self, window_title=None, window_handle=None) -> dict:
         import tempfile
         fd, path = tempfile.mkstemp(prefix="pc-shot-", suffix=".png")
@@ -406,18 +619,91 @@ class PywinautoBackend:
                           "UI_UNAVAILABLE")
         self._desktop = Desktop(backend="uia")
 
+    def _win32_windows(self) -> list:
+        # Win32 EnumWindows 로 최상위 창을 직접 열거한다.
+        # 네이티브 파일 대화상자(#32770 "열기")처럼 UIA 창 검색에서
+        # 빠지는 창도 잡기 위한 폴백 (단톡방 #3689 실패 원인).
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+        out = []
+        enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND,
+                                       wintypes.LPARAM)
+
+        def _cb(hwnd, _lparam):
+            try:
+                length = user32.GetWindowTextLengthW(hwnd)
+                buf = ctypes.create_unicode_buffer(length + 1)
+                user32.GetWindowTextW(hwnd, buf, length + 1)
+                cls = ctypes.create_unicode_buffer(256)
+                user32.GetClassNameW(hwnd, cls, len(cls))
+                pid = wintypes.DWORD(0)
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                GW_OWNER = 4
+                owner = user32.GetWindow(hwnd, GW_OWNER)
+                out.append({
+                    "title": buf.value,
+                    "handle": int(hwnd),
+                    "class_name": cls.value,
+                    "process_id": int(pid.value) or None,
+                    "visible": bool(user32.IsWindowVisible(hwnd)),
+                    "owner_handle": int(owner) if owner else None,
+                    "is_dialog": cls.value == FILE_DIALOG_CLASS,
+                })
+            except Exception:
+                pass
+            return True
+
+        user32.EnumWindows(enum_proc(_cb), 0)
+        return out
+
     def _window(self, window_title=None, window_handle=None):
         # 창을 맨 앞으로 가져오지 않는다 — set_focus/포그라운드 호출 없음.
         # UIA 패턴(Invoke/Value)은 백그라운드 창에서도 동작한다.
         if window_handle:
             win = self._desktop.window(handle=int(window_handle))
-        elif window_title:
-            win = self._desktop.window(title_re=".*%s.*" % _escape_re(window_title))
-        else:
-            win = self._desktop.window(active_only=True)
+            if not win.exists(timeout=5):
+                raise FSError("창을 찾을 수 없습니다: %s" % window_handle,
+                              "UI_ELEMENT_NOT_FOUND")
+            return win
+        if window_title:
+            # 정확 제목 일치(특히 "열기" 대화상자)는 Win32 열거로 먼저
+            # 잡는다 — UIA title_re 검색이 #32770 대화상자를 놓치는
+            # 경우가 있고, exists(timeout=5) 대기 낭비도 막는다.
+            try:
+                needle = str(window_title).strip().lower()
+                exact = [w for w in self._win32_windows()
+                         if w.get("visible")
+                         and str(w.get("title") or "").strip().lower()
+                         == needle]
+                if exact:
+                    exact.sort(key=lambda w: 0 if w.get("is_dialog") else 1)
+                    return self._desktop.window(handle=exact[0]["handle"])
+            except Exception:
+                pass
+            win = self._desktop.window(
+                title_re=".*%s.*" % _escape_re(window_title))
+            if win.exists(timeout=5):
+                return win
+            # UIA 로 못 찾으면 Win32 열거 부분 일치 폴백
+            try:
+                cand = _pick_file_dialog(self._win32_windows(),
+                                         window_title=window_title)
+                if cand is None:
+                    needle = str(window_title).strip().lower()
+                    hits = [w for w in self._win32_windows()
+                            if w.get("visible") and needle
+                            in str(w.get("title") or "").lower()]
+                    cand = hits[0] if hits else None
+                if cand is not None:
+                    return self._desktop.window(handle=cand["handle"])
+            except Exception:
+                pass
+            raise FSError("창을 찾을 수 없습니다: %s" % window_title,
+                          "UI_ELEMENT_NOT_FOUND")
+        win = self._desktop.window(active_only=True)
         if not win.exists(timeout=5):
-            raise FSError("창을 찾을 수 없습니다: %s"
-                          % (window_title or window_handle or "(활성 창)"),
+            raise FSError("창을 찾을 수 없습니다: (활성 창)",
                           "UI_ELEMENT_NOT_FOUND")
         return win
 
@@ -478,6 +764,30 @@ class PywinautoBackend:
                 })
             except Exception:
                 continue
+        # UIA 목록에 없는 창(네이티브 파일 대화상자 #32770 등)을
+        # Win32 열거로 보탠다 — ui_windows 에서 "열기"가 보여야
+        # handle 로 바로 지정할 수 있다.
+        try:
+            seen = {w.get("handle") for w in out}
+            for w in self._win32_windows():
+                if not w.get("visible") or w.get("handle") in seen:
+                    continue
+                if not w.get("title") and not w.get("is_dialog"):
+                    continue
+                out.append({
+                    "title": w.get("title") or "",
+                    "handle": w.get("handle"),
+                    "class_name": w.get("class_name"),
+                    "process_id": w.get("process_id"),
+                    "process_name": _process_name(w.get("process_id")),
+                    "active": False,
+                    "is_dialog": bool(w.get("is_dialog")),
+                })
+        except Exception:
+            pass
+        for w in out:
+            w.setdefault("is_dialog",
+                         w.get("class_name") == FILE_DIALOG_CLASS)
         return out
 
     def _find(self, window_title, name, automation_id, control_type,
@@ -620,6 +930,343 @@ class PywinautoBackend:
                     "UI_CLICK_FAILED")
         return {"clicked": _safe(elem.window_text), "method": method,
                 "center": _center(elem)}
+
+    def _point_target(self, x, y, window_title, window_handle, relative_to):
+        """좌표가 가리키는 대상 창의 자식 HWND 를 찾는다 (클릭/휠 공용).
+
+        창 범위 밖 좌표, 다른 창에 가려진 지점은 거부한다 — 엉뚱한 창을
+        조작해놓고 성공으로 보고하는 일을 막기 위해서다.
+        반환: (win, target_hwnd, screen_point, client_point, user32)
+        """
+        import ctypes
+        from ctypes import wintypes
+        win = self._window(window_title, window_handle)
+        hwnd = getattr(win.element_info, "handle", None)
+        if not hwnd:
+            raise FSError("조작할 창 핸들을 찾을 수 없습니다.",
+                          "UI_CLICK_FAILED")
+        user32 = ctypes.windll.user32
+
+        class _RECT(ctypes.Structure):
+            _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long),
+                        ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+
+        rect = _RECT()
+        if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            raise FSError("창 위치를 읽을 수 없습니다.", "UI_CLICK_FAILED")
+        screen = _click_at_screen_point(
+            x, y, relative_to,
+            (rect.left, rect.top, rect.right, rect.bottom))
+
+        # 그 지점에서 실제로 보이는 최상위 자식 창을 찾는다.
+        user32.WindowFromPoint.restype = wintypes.HWND
+        user32.WindowFromPoint.argtypes = [wintypes.POINT]
+        target = user32.WindowFromPoint(wintypes.POINT(screen[0], screen[1]))
+        if not target:
+            raise FSError("좌표(%d, %d)에 창이 없습니다." % tuple(screen),
+                          "UI_CLICK_FAILED")
+        GA_ROOT = 2
+        if user32.GetAncestor(target, GA_ROOT) != \
+                user32.GetAncestor(hwnd, GA_ROOT):
+            raise FSError(
+                "좌표(%d, %d)는 대상 창이 아니라 다른 창에 가려져 "
+                "있습니다. 창을 앞으로 가져오지 않으므로 조작을 "
+                "보내지 않았습니다. 창 지정과 좌표를 확인하세요."
+                % tuple(screen), "UI_CLICK_FAILED")
+
+        # 화면 좌표 → 대상 자식 창의 클라이언트 좌표
+        pt = wintypes.POINT(screen[0], screen[1])
+        if not user32.ScreenToClient(target, ctypes.byref(pt)):
+            raise FSError("클라이언트 좌표 변환에 실패했습니다.",
+                          "UI_CLICK_FAILED")
+        return win, target, screen, pt, user32
+
+    @staticmethod
+    def _target_class(user32, target) -> str:
+        import ctypes
+        buf = ctypes.create_unicode_buffer(256)
+        user32.GetClassNameW(target, buf, len(buf))
+        return buf.value
+
+    def click_at(self, x, y, window_title=None, window_handle=None,
+                 relative_to="window", button="left") -> dict:
+        """좌표 클릭 — 대상 창에 WM_LBUTTONDOWN/UP 을 직접 보낸다.
+
+        InvokePattern 없는 요소(유튜브 채널 행·카드 같은 일반 div)용
+        (Owner 2026-12-14). 실제 마우스 커서는 움직이지 않고 창을
+        앞으로 가져오지도 않는다.
+
+        좌표: relative_to="window" 면 스크린샷 픽셀(창 왼쪽 위 기준),
+        "screen" 이면 화면 절대 좌표.
+
+        한계: 메시지 전송까지만 확인한다. 일부 앱(비활성 크롬 등)은
+        PostMessage 마우스를 무시할 수 있어, 클릭 반영 여부는 이후
+        캡처/ui_tree 로 확인해야 한다 (verified=False 로 표시).
+        """
+        win, target, screen, pt, user32 = self._point_target(
+            x, y, window_title, window_handle, relative_to)
+        lparam = _pack_lparam(pt.x, pt.y)
+        import time as _t
+        for msg, wparam in _click_messages(button):
+            if not user32.PostMessageW(target, msg, wparam, lparam):
+                raise FSError(
+                    "클릭 메시지 전송 실패(0x%04X). 화면이 잠겨 있을 수 "
+                    "있습니다." % msg, "UI_CLICK_FAILED")
+            if msg in (WM_LBUTTONDOWN, WM_RBUTTONDOWN):
+                _t.sleep(0.05)  # down/up 사이 간격 (앱이 클릭으로 인식하게)
+        return {"clicked_at": [x, y], "center": screen, "button": button,
+                "relative_to": relative_to, "method": "post_message_click",
+                "window": _safe(win.window_text),
+                "target_class": self._target_class(user32, target),
+                "client": [pt.x, pt.y], "sent": True, "verified": False,
+                "note": "클릭 메시지 전송까지만 확인했습니다. 반영 여부는 "
+                        "캡처나 ui_tree 로 확인하세요."}
+
+    def scroll_at(self, x, y, direction="down",
+                  amount=DEFAULT_SCROLL_AMOUNT, window_title=None,
+                  window_handle=None, relative_to="window") -> dict:
+        """좌표 휠 스크롤 — 그 지점 창에 WM_MOUSEWHEEL 을 직접 보낸다.
+
+        마우스 휠 스크롤 (Owner 2026-12-14 추가 요청). 실제 커서는
+        움직이지 않고 창을 앞으로 가져오지도 않는다. amount 는 휠 칸 수
+        (1칸=delta 120), direction down/up/left/right.
+        좌표 규칙은 click_at 과 같다. 전송까지만 확인한다(verified=False).
+        """
+        win, target, screen, pt, user32 = self._point_target(
+            x, y, window_title, window_handle, relative_to)
+        # 휠이 그 지점 위에 있는 것처럼 먼저 move 를 보낸다 (클라이언트 좌표)
+        user32.PostMessageW(target, WM_MOUSEMOVE, 0, _pack_lparam(pt.x, pt.y))
+        msg, delta = _wheel_message(direction)
+        # WM_MOUSEWHEEL lParam 은 화면 좌표다 (클라이언트 좌표 아님)
+        lparam = _pack_lparam(screen[0], screen[1])
+        wparam = (delta & 0xFFFF) << 16
+        import time as _t
+        for _ in range(amount):
+            if not user32.PostMessageW(target, msg, wparam, lparam):
+                raise FSError(
+                    "휠 메시지 전송 실패(0x%04X). 화면이 잠겨 있을 수 "
+                    "있습니다." % msg, "UI_SCROLL_FAILED")
+            _t.sleep(0.03)
+        return {"scrolled_at": [x, y], "center": screen,
+                "direction": direction, "amount": amount,
+                "relative_to": relative_to, "method": "post_message_wheel",
+                "window": _safe(win.window_text),
+                "target_class": self._target_class(user32, target),
+                "client": [pt.x, pt.y], "sent": True, "verified": False,
+                "note": "휠 메시지 전송까지만 확인했습니다. 반영 여부는 "
+                        "캡처나 ui_tree 로 확인하세요."}
+
+    # -- ui_file_dialog --------------------------------------------------
+    def _dialog_controls(self, hwnd) -> list:
+        # 대화상자 자식 컨트롤 목록 (id·클래스·텍스트). inspect/디버그용.
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+        out = []
+        enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND,
+                                       wintypes.LPARAM)
+
+        def _cb(child, _lparam):
+            if len(out) >= 100:
+                return False
+            try:
+                cls = ctypes.create_unicode_buffer(256)
+                user32.GetClassNameW(child, cls, len(cls))
+                length = user32.GetWindowTextLengthW(child)
+                buf = ctypes.create_unicode_buffer(min(length, 512) + 1)
+                user32.GetWindowTextW(child, buf, len(buf))
+                out.append({"id": int(user32.GetDlgCtrlID(child)),
+                            "handle": int(child),
+                            "class_name": cls.value,
+                            "text": buf.value[:200]})
+            except Exception:
+                pass
+            return True
+
+        user32.EnumChildWindows(hwnd, enum_proc(_cb), 0)
+        return out
+
+    def _fill_filename(self, hwnd, path) -> tuple:
+        # 파일 이름 칸에 전체 경로를 넣는다. (성공 여부, 방법, 읽은 값)
+        # 1) Win32: GetDlgItem(1148) 콤보/에디트에 WM_SETTEXT + 읽어 대조
+        # 2) UIA: Edit/ComboBox 중 파일 이름 칸에 ValuePattern.SetValue
+        # 실제 커서·포커스는 건드리지 않는다.
+        import ctypes
+        user32 = ctypes.windll.user32
+        errors = []
+        ctrl = user32.GetDlgItem(hwnd, DLG_FILENAME_ID)
+        if ctrl:
+            targets = [ctrl]
+            # 콤보박스면 안쪽 Edit 자식이 실제 입력칸이다
+            for c in self._dialog_controls(ctrl):
+                if c.get("class_name") == "Edit":
+                    targets.insert(0, c["handle"])
+                    break
+            for target in targets:
+                try:
+                    user32.SendMessageW(target, WM_SETTEXT, 0, path)
+                    buf = ctypes.create_unicode_buffer(2048)
+                    user32.GetWindowTextW(target, buf, len(buf))
+                    if buf.value.strip().lower() == path.strip().lower():
+                        return True, "win32_settext", buf.value
+                    errors.append("win32 읽은 값 불일치: %r" % buf.value[:120])
+                except Exception as exc:
+                    errors.append("win32: %s" % exc)
+        else:
+            errors.append("파일 이름 컨트롤(id=%d) 없음" % DLG_FILENAME_ID)
+        # UIA 폴백
+        try:
+            win = self._desktop.window(handle=int(hwnd))
+            cands = []
+            for ctype in ("Edit", "ComboBox"):
+                try:
+                    cands.extend(win.descendants(control_type=ctype))
+                except Exception:
+                    pass
+            def _score(elem):
+                aid = str(_safe(lambda: elem.element_info.automation_id)
+                          or "")
+                name = _safe(elem.window_text)
+                if aid in (str(DLG_FILENAME_ID), "FileNameEdit",
+                           "FileNameControlHost", "1148"):
+                    return 0
+                if "파일 이름" in name or "file name" in name.lower():
+                    return 1
+                return 2
+            for elem in sorted(cands, key=_score):
+                if _score(elem) >= 2:
+                    continue
+                try:
+                    elem.iface_value.SetValue(path)
+                    value = ""
+                    try:
+                        value = elem.get_value() or ""
+                    except Exception:
+                        value = _safe(lambda: elem.iface_value.CurrentValue)
+                    if str(value).strip().lower() == path.strip().lower():
+                        return True, "uia_value_pattern", value
+                    errors.append("uia 읽은 값 불일치: %r"
+                                  % str(value)[:120])
+                except Exception as exc:
+                    errors.append("uia: %s" % exc)
+        except Exception as exc:
+            errors.append("uia 창 열기: %s" % exc)
+        return False, "; ".join(errors), ""
+
+    def _click_dialog_button(self, hwnd, action) -> str:
+        # 열기(IDOK)/취소(IDCANCEL) 버튼 클릭. 방법 문자열 반환, 실패 시 예외.
+        import ctypes
+        user32 = ctypes.windll.user32
+        btn_id = DLG_CANCEL_ID if action == "cancel" else DLG_OK_ID
+        btn = user32.GetDlgItem(hwnd, btn_id)
+        if btn and user32.PostMessageW(btn, BM_CLICK, 0, 0):
+            return "win32_bm_click"
+        # UIA 버튼 이름 폴백
+        names = ("취소", "Cancel") if action == "cancel" else ("열기", "Open")
+        try:
+            win = self._desktop.window(handle=int(hwnd))
+            for name in names:
+                elem = win.child_window(title=name, control_type="Button")
+                if elem.exists(timeout=1):
+                    elem.iface_invoke.Invoke()
+                    return "uia_invoke"
+        except Exception:
+            pass
+        # 마지막: 대화상자에 WM_COMMAND(IDOK/IDCANCEL)
+        if user32.PostMessageW(hwnd, WM_COMMAND, btn_id, 0):
+            return "win32_wm_command"
+        raise FSError("대화상자 버튼 클릭 메시지를 보내지 못했습니다. "
+                      "화면이 잠겨 있을 수 있습니다.", "UI_CLICK_FAILED")
+
+    def file_dialog(self, path=None, action="open", window_title=None,
+                    window_handle=None, timeout_seconds=5,
+                    submit=True) -> dict:
+        # 파일 선택 대화상자 한 번에 처리 (Owner 2026-12-14 추가 수정).
+        # 배경: 크롬 "파일 선택" 뒤 뜨는 네이티브 "열기" 대화상자(#32770)를
+        # UIA 창 검색이 못 찾아 ui_tree 가 실패했다(단톡방 #3689).
+        # Win32 EnumWindows 로 대화상자를 찾아(뜰 때까지 timeout 대기),
+        # 파일 이름 칸에 전체 경로 입력 → 열기 버튼 → 닫힘까지 확인한다.
+        # action: open(경로 입력+열기) / cancel(취소) / inspect(상태만).
+        # submit=false 면 입력만 하고 열기는 누르지 않는다.
+        # 실제 커서는 움직이지 않고 창을 앞으로 가져오지도 않는다.
+        import ctypes
+        import time as _t
+        if action == "open" and path and not os.path.exists(path):
+            raise FSError("선택할 파일이 없습니다: %s" % path,
+                          "FILE_NOT_FOUND")
+        user32 = ctypes.windll.user32
+        deadline = _t.time() + float(timeout_seconds)
+        dlg = None
+        while True:
+            dlg = _pick_file_dialog(self._win32_windows(),
+                                    window_title=window_title,
+                                    window_handle=window_handle)
+            if dlg is not None or _t.time() >= deadline:
+                break
+            _t.sleep(0.25)
+        if dlg is None:
+            raise FSError(
+                "파일 선택 대화상자를 찾을 수 없습니다. 파일 선택 버튼을 "
+                '먼저 눌렀는지, ui_windows 에 열기 창이 보이는지 '
+                "확인하세요.", "UI_ELEMENT_NOT_FOUND")
+        hwnd = int(dlg["handle"])
+        data = {"action": action, "path": path,
+                "dialog_title": dlg.get("title"),
+                "dialog_handle": hwnd,
+                "class_name": dlg.get("class_name"),
+                "owner_handle": dlg.get("owner_handle"),
+                "center": None}
+        # 가상마우스 마커용 중심 좌표
+        try:
+            class _RECT(ctypes.Structure):
+                _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long),
+                            ("right", ctypes.c_long),
+                            ("bottom", ctypes.c_long)]
+            rect = _RECT()
+            if user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                data["center"] = [(rect.left + rect.right) // 2,
+                                  (rect.top + rect.bottom) // 2]
+        except Exception:
+            pass
+        if action == "inspect":
+            data.update({"controls": self._dialog_controls(hwnd),
+                         "dialog_closed": False, "verified": True,
+                         "method": "win32_enum"})
+            return data
+        filled, fill_method, readback = (False, None, "")
+        if action == "open":
+            filled, fill_method, readback = self._fill_filename(hwnd, path)
+            data.update({"filled": filled, "fill_method": fill_method,
+                         "readback": readback})
+            if not filled:
+                raise FSError(
+                    "파일 이름 칸에 경로를 넣지 못했습니다: %s. "
+                    "ui_file_dialog action=inspect 로 컨트롤을 확인하세요."
+                    % fill_method, "UI_TYPE_FAILED")
+        if not submit:
+            data.update({"submitted": False, "dialog_closed": False,
+                         "verified": filled,
+                         "note": "경로 입력까지만 했습니다. 열기는 "
+                                 "submit=true 로 다시 보내거나 ui_click "
+                                 "으로 누르세요."})
+            return data
+        data["click_method"] = self._click_dialog_button(hwnd, action)
+        data["submitted"] = True
+        # 닫힘 확인 (최대 3초) — 안 닫히면 성공인 척하지 않는다
+        closed = False
+        wait_until = _t.time() + 3
+        while _t.time() < wait_until:
+            if not user32.IsWindow(hwnd) \
+                    or not user32.IsWindowVisible(hwnd):
+                closed = True
+                break
+            _t.sleep(0.2)
+        data.update({"dialog_closed": closed, "verified": closed})
+        if not closed:
+            data["note"] = ("버튼 클릭은 보냈지만 대화상자가 아직 열려 "
+                            "있습니다. 경로가 틀렸거나 확인 팝업이 떴을 수 "
+                            "있으니 캡처/inspect 로 확인하세요.")
+        return data
 
     def type_text(self, text, name=None, automation_id=None, control_type=None,
                   window_title=None, window_handle=None, append=False, near_text=None, nth=None) -> dict:
@@ -1556,7 +2203,8 @@ class ActionExecutor:
     """v1 동사 디스패치. 승인 등급 검사는 validator/processor 몫."""
 
     VERBS = {"run_program", "ui_windows", "ui_tree", "ui_read", "ui_click",
-             "ui_type", "ui_key", "ui_scroll", "ui_tabs", "screenshot", "write_file"}
+             "ui_click_at", "ui_scroll_at", "ui_file_dialog", "ui_type",
+             "ui_key", "ui_scroll", "ui_tabs", "screenshot", "write_file"}
 
     def __init__(self, runner: Optional[ProgramRunner] = None,
                  backend: Any = None, audit: Optional[Callable[[dict], None]] = None,
@@ -1577,7 +2225,7 @@ class ActionExecutor:
 
     def execute(self, command: str, args: dict, sender: Optional[str] = None) -> dict:
         args = args or {}
-        if command in ("ui_tree", "ui_read", "ui_click", "ui_type", "ui_key", "ui_scroll", "ui_tabs", "screenshot"):
+        if command in ("ui_tree", "ui_read", "ui_click", "ui_click_at", "ui_scroll_at", "ui_file_dialog", "ui_type", "ui_key", "ui_scroll", "ui_tabs", "screenshot"):
             # 같은 창 동시 조작 방지 (AI별 가상 마우스 충돌 방지)
             lock = self._window_locks.lock_for(
                 args.get("window_handle") or args.get("window_title"))
@@ -1667,6 +2315,24 @@ class ActionExecutor:
             data = self.backend.read(**_target(args))
         elif command == "ui_click":
             data = self.backend.click(**_target(args))
+        elif command == "ui_click_at":
+            click_args = _click_at_args(args)
+            if click_args["relative_to"] == "screen":
+                # 화면 좌표는 클릭 전에 마커를 먼저 띄워 Owner 이
+                # 어디를 누르는지 볼 수 있게 한다.
+                self.virtual_mouse.show(
+                    sender, click_args["x"], click_args["y"],
+                    label="click_at")
+            data = self.backend.click_at(**click_args)
+        elif command == "ui_scroll_at":
+            scroll_args = _scroll_at_args(args)
+            if scroll_args["relative_to"] == "screen":
+                self.virtual_mouse.show(
+                    sender, scroll_args["x"], scroll_args["y"],
+                    label="scroll_at")
+            data = self.backend.scroll_at(**scroll_args)
+        elif command == "ui_file_dialog":
+            data = self.backend.file_dialog(**_file_dialog_args(args))
         elif command == "ui_type":
             text = args.get("text")
             if not isinstance(text, str) or len(text) > MAX_TYPE_LEN:
@@ -1713,12 +2379,13 @@ class ActionExecutor:
         else:
             raise FSError("v1 에서 실행할 수 없는 동사입니다: %s" % command,
                           "UNKNOWN_COMMAND")
-        if command in ("ui_click", "ui_type", "ui_scroll") and isinstance(data, dict):
+        if command in ("ui_click", "ui_click_at", "ui_scroll_at", "ui_file_dialog", "ui_type", "ui_scroll") \
+                and isinstance(data, dict):
             center = data.get("center") or [None, None]
             data["virtual_mouse"] = self.virtual_mouse.show(
                 sender, center[0], center[1],
                 label=str(data.get("clicked") or data.get("typed_into")
-                          or data.get("scrolled") or ""))
+                          or data.get("scrolled") or command))
         if command == "ui_tabs" and isinstance(data, dict) \
                 and data.get("selected"):
             center = data.get("center") or [None, None]
@@ -1745,6 +2412,56 @@ def _tab_query(args: dict, canonical: str, alias: str) -> Optional[str]:
     return value or None
 
 
+def _click_at_args(args: dict) -> dict:
+    """ui_click_at 인자 검증·정규화.
+
+    x, y 필수 정수. relative_to 생략 시 창 지정이 있으면 "window"
+    (스크린샷 픽셀), 없으면 "screen" (화면 절대 좌표).
+    """
+    x, y = args.get("x"), args.get("y")
+    for name, value in (("x", x), ("y", y)):
+        if isinstance(value, bool) or not isinstance(value, int) \
+                or not -MAX_CLICK_COORD <= value <= MAX_CLICK_COORD:
+            raise FSError("%s 는 -%d~%d 정수 좌표여야 합니다: %r"
+                          % (name, MAX_CLICK_COORD, MAX_CLICK_COORD, value),
+                          "UNKNOWN_COMMAND")
+    relative_to = args.get("relative_to")
+    if relative_to is None:
+        relative_to = "window" if (args.get("window_title")
+                                   or args.get("window_handle")) else "screen"
+    relative_to = str(relative_to).strip().lower()
+    if relative_to not in CLICK_AT_RELATIVE:
+        raise FSError("relative_to 는 window 또는 screen 이어야 합니다: %s"
+                      % relative_to, "UNKNOWN_COMMAND")
+    if relative_to == "window" and (x < 0 or y < 0):
+        raise FSError("window 기준 좌표(스크린샷 픽셀)는 0 이상이어야 "
+                      "합니다: (%d, %d)" % (x, y), "UNKNOWN_COMMAND")
+    button = str(args.get("button") or "left").strip().lower()
+    if button not in CLICK_AT_BUTTONS:
+        raise FSError("button 은 left 또는 right 여야 합니다: %s" % button,
+                      "UNKNOWN_COMMAND")
+    return {"x": x, "y": y, "window_title": args.get("window_title"),
+            "window_handle": args.get("window_handle"),
+            "relative_to": relative_to, "button": button}
+
+
+def _scroll_at_args(args: dict) -> dict:
+    """ui_scroll_at 인자 검증 — 좌표 규칙은 ui_click_at 과 같다."""
+    base = _click_at_args(args)
+    base.pop("button", None)
+    direction = str(args.get("direction") or "down").strip().lower()
+    if direction not in SCROLL_DIRECTIONS:
+        raise FSError("direction 은 down/up/left/right 중 하나여야 합니다: %s"
+                      % direction, "UNKNOWN_COMMAND")
+    amount = args.get("amount", DEFAULT_SCROLL_AMOUNT)
+    if isinstance(amount, bool) or not isinstance(amount, int) \
+            or not 1 <= amount <= MAX_SCROLL_AMOUNT:
+        raise FSError("amount 는 1~%d 정수여야 합니다." % MAX_SCROLL_AMOUNT,
+                      "UNKNOWN_COMMAND")
+    base.update({"direction": direction, "amount": amount})
+    return base
+
+
 def _target(args: dict) -> dict:
     return {"name": args.get("name"), "automation_id": args.get("automation_id"),
             "control_type": args.get("control_type"),
@@ -1768,6 +2485,26 @@ def approval_detail(command: str, args: dict) -> str:
     if command == "ui_click":
         return "클릭: %s (%s 창)" % (args.get("name") or args.get("automation_id") or "?",
                                      args.get("window_title") or "활성")
+    if command == "ui_click_at":
+        return "좌표 클릭: (%s, %s) %s 기준 (%s 창)" % (
+            args.get("x"), args.get("y"),
+            args.get("relative_to") or ("window" if args.get("window_title")
+                                        or args.get("window_handle")
+                                        else "screen"),
+            args.get("window_title") or "활성")
+    if command == "ui_scroll_at":
+        return "좌표 휠 스크롤: (%s, %s) %s %s칸 (%s 창)" % (
+            args.get("x"), args.get("y"),
+            args.get("direction") or "down",
+            args.get("amount") or DEFAULT_SCROLL_AMOUNT,
+            args.get("window_title") or "활성")
+    if command == "ui_file_dialog":
+        action = str(args.get("action") or "open")
+        if action == "inspect":
+            return "파일 대화상자 상태 확인"
+        if action == "cancel":
+            return "파일 대화상자 취소"
+        return "파일 선택: %s" % (args.get("path") or "?")
     if command == "ui_type":
         text = str(args.get("text") or "")
         return "입력: %s 에 %d자 (%s…)" % (

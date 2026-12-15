@@ -950,3 +950,253 @@ class TestDuplicatePrevention(unittest.TestCase):
             "title_contains": "likesuno", "force_new": True})
         self.assertFalse(data["reused"])
         self.assertEqual(len(calls), 1)
+
+
+class ClickAtScrollAtTest(unittest.TestCase):
+    """v1.23: ui_click_at 좌표 클릭 + ui_scroll_at 휠 스크롤 + 마커 개선.
+
+    Owner 2026-12-14 / 메인뮤즈 수정 요청(방 #3666): InvokePattern 없는
+    유튜브 채널 행을 스크린샷 좌표로 클릭, 실제 커서는 움직이지 않게,
+    가상마우스 마커가 보이게. 추가 요청: 마우스 휠 스크롤도 가능하게.
+    """
+
+    def _executor(self):
+        self.backend = FakeUIABackend()
+        return ActionExecutor(backend=self.backend)
+
+    def test_click_at_window_relative_default_with_window(self):
+        ex = self._executor()
+        data = ex.execute("ui_click_at",
+                          {"x": 950, "y": 445, "window_title": "YouTube - Chrome"},
+                          sender="main-muse")
+        self.assertEqual(data["relative_to"], "window")
+        self.assertEqual(data["clicked_at"], [950, 445])
+        self.assertEqual(data["center"], [950, 445])  # 가짜 창 원점 (0,0)
+        self.assertEqual(data["method"], "post_message_click")
+        self.assertTrue(data["sent"])
+        self.assertFalse(data["verified"])  # 전송까지만 — 반영은 캡처 확인
+        self.assertEqual(data["virtual_mouse"]["sender"], "main-muse")
+        self.assertEqual(self.backend.actions[-1][0], "click_at")
+
+    def test_click_at_screen_default_without_window(self):
+        data = self._executor().execute("ui_click_at", {"x": 100, "y": 200})
+        self.assertEqual(data["relative_to"], "screen")
+        self.assertEqual(data["center"], [100, 200])
+
+    def test_click_at_window_offset_applied(self):
+        ex = self._executor()
+        self.backend.window_rect = (100, 50, 2020, 1130)
+        data = ex.execute("ui_click_at",
+                          {"x": 10, "y": 20, "window_title": "YouTube"})
+        self.assertEqual(data["center"], [110, 70])
+
+    def test_click_at_outside_window_rejected(self):
+        ex = self._executor()
+        with self.assertRaises(FSError) as ctx:
+            ex.execute("ui_click_at",
+                       {"x": 5000, "y": 10, "window_title": "YouTube"})
+        self.assertEqual(ctx.exception.code, "UI_CLICK_FAILED")
+        with self.assertRaises(FSError):
+            ex.execute("ui_click_at", {"x": 10, "y": 9999,
+                                       "relative_to": "screen"})
+
+    def test_click_at_bad_args_rejected(self):
+        ex = self._executor()
+        for args in ({"y": 1}, {"x": 1}, {"x": "950", "y": 1},
+                     {"x": True, "y": 1}, {"x": 40000, "y": 1},
+                     {"x": -1, "y": 1, "window_title": "YouTube"},
+                     {"x": 1, "y": 1, "relative_to": "desktop"},
+                     {"x": 1, "y": 1, "button": "middle"}):
+            with self.assertRaises(FSError) as ctx:
+                ex.execute("ui_click_at", args)
+            self.assertEqual(ctx.exception.code, "UNKNOWN_COMMAND", args)
+
+    def test_click_at_right_button(self):
+        data = self._executor().execute(
+            "ui_click_at", {"x": 5, "y": 5, "button": "right"})
+        self.assertEqual(data["button"], "right")
+
+    def test_scroll_at_wheel(self):
+        ex = self._executor()
+        data = ex.execute("ui_scroll_at",
+                          {"x": 800, "y": 600, "direction": "down",
+                           "amount": 5, "window_title": "YouTube - Chrome"},
+                          sender="jarvis")
+        self.assertEqual(data["direction"], "down")
+        self.assertEqual(data["amount"], 5)
+        self.assertEqual(data["method"], "post_message_wheel")
+        self.assertEqual(data["center"], [800, 600])
+        self.assertEqual(data["virtual_mouse"]["sender"], "jarvis")
+        self.assertEqual(self.backend.actions[-1],
+                         ("scroll_at", 800, 600, "down", 5))
+
+    def test_scroll_at_defaults_and_bad_args(self):
+        ex = self._executor()
+        data = ex.execute("ui_scroll_at", {"x": 1, "y": 1})
+        self.assertEqual((data["direction"], data["amount"]), ("down", 3))
+        for args in ({"x": 1, "y": 1, "direction": "diagonal"},
+                     {"x": 1, "y": 1, "amount": 0},
+                     {"x": 1, "y": 1, "amount": 51},
+                     {"x": 1, "y": 1, "amount": "3"}):
+            with self.assertRaises(FSError) as ctx:
+                ex.execute("ui_scroll_at", args)
+            self.assertEqual(ctx.exception.code, "UNKNOWN_COMMAND", args)
+        with self.assertRaises(FSError) as ctx:
+            ex.execute("ui_scroll_at", {"x": 9999, "y": 1,
+                                        "window_title": "YouTube"})
+        self.assertEqual(ctx.exception.code, "UI_CLICK_FAILED")
+
+    def test_click_at_scroll_at_approve_grade(self):
+        from security import GRADE_APPROVE
+        self.assertEqual(ALL_VERBS["ui_click_at"].grade, GRADE_APPROVE)
+        self.assertEqual(ALL_VERBS["ui_scroll_at"].grade, GRADE_APPROVE)
+
+    def test_no_physical_cursor_calls_in_source(self):
+        src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                "pc_actions.py"), encoding="utf-8").read()
+        for banned in ("SetCursorPos", "mouse_event", "SendInput",
+                       ".click_input(", "SetForegroundWindow"):
+            self.assertNotIn(banned, src)
+        # 가상마우스 방식: 창에 직접 메시지
+        self.assertIn("WM_LBUTTONDOWN", src)
+        self.assertIn("WM_MOUSEWHEEL", src)
+        self.assertIn("WindowFromPoint", src)
+
+    def test_pack_lparam_and_wheel_message(self):
+        from pc_actions import (_pack_lparam, _wheel_message,
+                                WM_MOUSEWHEEL, WM_MOUSEHWHEEL)
+        self.assertEqual(_pack_lparam(950, 445), (445 << 16) | 950)
+        self.assertEqual(_pack_lparam(-1, -2), 0xFFFEFFFF)
+        self.assertEqual(_wheel_message("down"), (WM_MOUSEWHEEL, -120))
+        self.assertEqual(_wheel_message("up"), (WM_MOUSEWHEEL, 120))
+        self.assertEqual(_wheel_message("right"), (WM_MOUSEHWHEEL, 120))
+        self.assertEqual(_wheel_message("left"), (WM_MOUSEHWHEEL, -120))
+
+    def test_marker_bigger_and_longer(self):
+        from virtual_mouse import MARKER_MS, MARKER_SIZE, VirtualMouse, colorref
+        self.assertGreaterEqual(MARKER_MS, 2000)   # 기존 1200 — 안 보였음
+        self.assertGreaterEqual(MARKER_SIZE, 48)   # 기존 26
+        self.assertEqual(colorref("#2e7dff"), 0x2e | (0x7d << 8) | (0xff << 16))
+        vm = VirtualMouse()
+        info = vm.show("jarvis", 100, 200, label="click_at")
+        self.assertEqual(info["marker_ms"], MARKER_MS)
+        self.assertEqual(info["marker_size"], MARKER_SIZE)
+        self.assertFalse(info["shown"])  # 리눅스에서는 표시 안 함
+
+    def test_approval_detail_click_at_scroll_at(self):
+        from pc_actions import approval_detail
+        self.assertIn("950", approval_detail(
+            "ui_click_at", {"x": 950, "y": 445, "window_title": "YouTube"}))
+        self.assertIn("휠", approval_detail(
+            "ui_scroll_at", {"x": 1, "y": 2, "direction": "down",
+                             "amount": 5}))
+
+
+class FileDialogTest(unittest.TestCase):
+    """v1.24: 파일 선택 대화상자 (Owner 2026-12-14 추가 수정).
+
+    크롬 업로드의 네이티브 "열기" 대화상자(#32770)를 UIA 창 검색이 못 찾아
+    ui_tree 가 UI_ELEMENT_NOT_FOUND 로 실패했다(단톡방 #3688/#3689).
+    Win32 열거 폴백 + ui_file_dialog 동사로 경로 입력·열기·취소·inspect.
+    """
+
+    def _executor(self):
+        self.backend = FakeUIABackend()
+        return ActionExecutor(backend=self.backend)
+
+    def test_file_dialog_open_fills_and_submits(self):
+        ex = self._executor()
+        data = ex.execute(
+            "ui_file_dialog",
+            {"path": r"E:\likesuno\output\mp4\song_landscape.mp4"},
+            sender="main-muse")
+        self.assertEqual(data["action"], "open")
+        self.assertEqual(data["dialog_title"], "열기")
+        self.assertEqual(data["class_name"], "#32770")
+        self.assertTrue(data["filled"])
+        self.assertTrue(data["submitted"])
+        self.assertTrue(data["dialog_closed"])
+        self.assertTrue(data["verified"])
+        self.assertEqual(self.backend.actions[-1][0], "file_dialog")
+
+    def test_file_dialog_submit_false_fills_only(self):
+        data = self._executor().execute(
+            "ui_file_dialog", {"path": r"D:\a.mp4", "submit": False})
+        self.assertTrue(data["filled"])
+        self.assertFalse(data["submitted"])
+        self.assertFalse(data["dialog_closed"])
+
+    def test_file_dialog_cancel_and_inspect(self):
+        ex = self._executor()
+        data = ex.execute("ui_file_dialog", {"action": "cancel"})
+        self.assertEqual(data["action"], "cancel")
+        self.assertTrue(data["dialog_closed"])
+        data = ex.execute("ui_file_dialog", {"action": "inspect"})
+        ids = [c["id"] for c in data["controls"]]
+        self.assertIn(1148, ids)   # 파일 이름 칸
+        self.assertIn(1, ids)      # 열기 IDOK
+        self.assertIn(2, ids)      # 취소 IDCANCEL
+        self.assertFalse(data["dialog_closed"])
+
+    def test_file_dialog_not_found(self):
+        ex = self._executor()
+        self.backend.file_dialog_data = False
+        with self.assertRaises(FSError) as ctx:
+            ex.execute("ui_file_dialog", {"path": r"D:\a.mp4"})
+        self.assertEqual(ctx.exception.code, "UI_ELEMENT_NOT_FOUND")
+
+    def test_file_dialog_bad_args_rejected(self):
+        ex = self._executor()
+        for args in ({}, {"path": ""}, {"path": 123},
+                     {"path": "a\nb.mp4"},
+                     {"action": "delete", "path": r"D:\a.mp4"},
+                     {"path": r"D:\a.mp4", "timeout_seconds": 31},
+                     {"path": r"D:\a.mp4", "timeout_seconds": -1},
+                     {"path": r"D:\a.mp4", "timeout_seconds": True},
+                     {"path": r"D:\a.mp4", "submit": "yes"}):
+            with self.assertRaises(FSError) as ctx:
+                ex.execute("ui_file_dialog", args)
+            self.assertEqual(ctx.exception.code, "UNKNOWN_COMMAND", args)
+
+    def test_pick_file_dialog(self):
+        from pc_actions import _pick_file_dialog
+        wins = [
+            {"title": "채널 콘텐츠 - YouTube Studio - Chrome",
+             "handle": 10, "class_name": "Chrome_WidgetWin_1",
+             "visible": True},
+            {"title": "열기", "handle": 20, "class_name": "#32770",
+             "visible": True},
+            {"title": "숨은 대화상자", "handle": 30,
+             "class_name": "#32770", "visible": False},
+        ]
+        self.assertEqual(_pick_file_dialog(wins)["handle"], 20)
+        self.assertEqual(
+            _pick_file_dialog(wins, window_title="열기")["handle"], 20)
+        self.assertEqual(
+            _pick_file_dialog(wins, window_handle=10)["handle"], 10)
+        self.assertIsNone(_pick_file_dialog(wins[:1]))
+        self.assertIsNone(_pick_file_dialog(wins, window_handle=99))
+        # 제목이 달라도 #32770 이면 후보
+        other = [{"title": "파일 업로드", "handle": 40,
+                  "class_name": "#32770", "visible": True}]
+        self.assertEqual(_pick_file_dialog(other)["handle"], 40)
+
+    def test_file_dialog_approve_grade_and_detail(self):
+        from security import GRADE_APPROVE
+        from pc_actions import approval_detail
+        self.assertEqual(ALL_VERBS["ui_file_dialog"].grade, GRADE_APPROVE)
+        self.assertIn("song.mp4", approval_detail(
+            "ui_file_dialog", {"path": r"E:\song.mp4"}))
+        self.assertIn("취소", approval_detail(
+            "ui_file_dialog", {"action": "cancel"}))
+
+    def test_win32_enum_fallback_in_source(self):
+        src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                "pc_actions.py"), encoding="utf-8").read()
+        self.assertIn("EnumWindows", src)
+        self.assertIn("#32770", src)
+        self.assertIn("GetDlgItem", src)
+        self.assertIn("BM_CLICK", src)
+        for banned in ("SetCursorPos", "mouse_event", "SendInput",
+                       ".click_input(", "SetForegroundWindow"):
+            self.assertNotIn(banned, src)

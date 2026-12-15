@@ -4,7 +4,7 @@
 #   powershell -ExecutionPolicy Bypass -File install.ps1 -Build     # exe 까지
 #
 # 자동 시작(레지스트리 Run, 작업 스케줄러)은 등록하지 않는다. Owner 결정 #212:
-# "쓰 때만 켜는" 온디맨드. the owner이 실행할 때만 에이전트가 산다.
+# "쓰 때만 켜는" 온디맨드. 소유자가 실행할 때만 에이전트가 산다.
 
 param(
     [switch]$Build,
@@ -49,7 +49,7 @@ if ($Build) {
 if (-not (Test-Path $Config)) {
     Copy-Item "config.example.json" $Config
     Write-Host "설정 파일 생성: $Config" -ForegroundColor Yellow
-    Write-Host "  → allowed_roots 를 the owner PC 의 허용 폴더로 바꾸세요." -ForegroundColor Yellow
+    Write-Host "  → allowed_roots 를 소유자 PC 의 허용 폴더로 바꾸세요." -ForegroundColor Yellow
     Write-Host "  → 예: C:\Users\<you>\Documents\AI_Workspace" -ForegroundColor Yellow
 }
 

@@ -71,5 +71,7 @@
     "floating_badge": true
   },
   "allow_file_write": false,
-  "keep_display_on": true
+  "keep_display_on": true,
+  "command_channel": "direct",
+  "direct_wait_seconds": 15
 }

@@ -193,10 +193,10 @@ class PathGuardTests(WorkspaceCase):
         self.assertEqual(res.code, "BLOCKED_SENSITIVE")
         # 루트 상대 경로 ADS(키링 #404·#405): 앞 백슬래시 하나는 윈도우
         # 표기라 POSIX 절대 경로로 오인해 통과시키면 안 된다
-        self.assertTrue(has_alternate_data_stream(r"\Users\<you>\Documents\AI_Workspace\notes.txt:hidden"))
+        self.assertTrue(has_alternate_data_stream(r"\Users\Owner\Documents\AI_Workspace\notes.txt:hidden"))
         self.assertTrue(has_alternate_data_stream(r"\notes.txt:hidden"))
         self.assertFalse(has_alternate_data_stream(r"\Users\Owner\Documents\notes.txt"))
-        res = self.guard.resolve(r"\Users\<you>\Documents\AI_Workspace\notes.txt:hidden")
+        res = self.guard.resolve(r"\Users\Owner\Documents\AI_Workspace\notes.txt:hidden")
         self.assertFalse(res.ok)
         self.assertEqual(res.code, "BLOCKED_SENSITIVE")
         # 드라이브 상대 경로(키링 #405): C:foo·a:b 는 드라이브별 현재

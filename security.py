@@ -29,7 +29,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable, Iterable, Optional
 
-AGENT_VERSION = "0.2.17-v1.22"
+AGENT_VERSION = "0.2.20-v1.25"
 
 #: 허브 규격 v2 §5 의 오류 코드 11종 + 하드링크 차단 확장 1종.
 #: `HARDLINK_DENIED` 는 키링 독립 검증(#244) 권고로 추가했다(규격 v3 반영 요청).
@@ -504,6 +504,18 @@ V1_VERBS: dict[str, VerbSpec] = {
     "ui_tree": VerbSpec("ui_tree", GRADE_AUTO, needs_path=False),
     "ui_read": VerbSpec("ui_read", GRADE_AUTO, needs_path=False),
     "ui_click": VerbSpec("ui_click", GRADE_APPROVE, needs_path=False),
+    # 좌표 클릭 (Owner 2026-12-14): InvokePattern 없는 요소(유튜브 채널
+    # 행 등)를 스크린샷 좌표로 클릭. 창에 WM_LBUTTONDOWN/UP 을 직접
+    # 보내고 실제 커서는 움직이지 않는다. 화면 조작이라 승인 등급.
+    "ui_click_at": VerbSpec("ui_click_at", GRADE_APPROVE, needs_path=False),
+    # 좌표 휠 스크롤 (Owner 2026-12-14): 그 지점 창에 WM_MOUSEWHEEL 을
+    # 직접 보내 마우스 휠처럼 스크롤. 실제 커서는 움직이지 않는다.
+    "ui_scroll_at": VerbSpec("ui_scroll_at", GRADE_APPROVE, needs_path=False),
+    # 파일 선택 대화상자 (Owner 2026-12-14 추가 수정): 크롬 업로드의
+    # 네이티브 "열기" 대화상자(#32770)는 UIA 창 검색에서 빠져 ui_tree 로
+    # 못 찾았다. Win32 창 열거로 찾아 경로 입력 + 열기/취소까지 한 번에.
+    # 화면 조작이라 승인 등급.
+    "ui_file_dialog": VerbSpec("ui_file_dialog", GRADE_APPROVE, needs_path=False),
     "ui_type": VerbSpec("ui_type", GRADE_APPROVE, needs_path=False),
     "ui_key": VerbSpec("ui_key", GRADE_APPROVE, needs_path=False),
     # 창 스크롤 (Owner 2026-12-13): 화면 아래 요소가 안 보일 때 내리기.

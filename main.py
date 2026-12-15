@@ -20,7 +20,8 @@ import time
 from typing import Any, Optional
 
 from fs_readonly import FSError, ReadOnlyFS, ReadOnlyLimits
-from hub_client import CommandProcessor, HubClient, Poller
+from direct_client import DirectRunner
+from hub_client import CommandProcessor, HubClient, HubError, Poller
 from pc_actions import ActionExecutor, FileWriter, KeepAwake, ProgramRunner
 from security import (
     AGENT_VERSION,
@@ -46,6 +47,9 @@ DEFAULTS: dict[str, Any] = {
     "hub_url": "https://your-hub.example.com/agent-mail",
     "token_env": "PC_AGENT_TOKEN",
     "poll_interval_seconds": 3,
+    # 명령 채널: "direct"(허브 직접 채널 롱폴링, 기본) | "room"(단톡방 경유, 구방식)
+    "command_channel": "direct",
+    "direct_wait_seconds": 15,
     "rooms": ["general"],
     "allow_dm": True,
     "allowed_roots": [],
@@ -168,7 +172,11 @@ def build_agent(config: dict, *, ui_enabled: bool = True,
     if token:
         client = HubClient(config["hub_url"], token, handle)
     poller = None
+    direct = None
     if client is not None:
+        direct = DirectRunner(
+            client, processor, audit=audit,
+            wait_seconds=float(config.get("direct_wait_seconds", 15)))
         poller = Poller(
             client, processor, handle=handle,
             rooms=config["rooms"], allow_dm=bool(config["allow_dm"]),
@@ -185,6 +193,7 @@ def build_agent(config: dict, *, ui_enabled: bool = True,
         "processor": processor,
         "client": client,
         "poller": poller,
+        "direct": direct,
         "status": status,
         "controller": controller,
         "ui": ui,
@@ -241,12 +250,18 @@ def run_poll_loop(agent: dict, *, interval: float, once: bool = False,
         except (ValueError, OSError):
             pass  # 메인 스레드가 아니면 무시
 
+    channel = str(agent["config"].get("command_channel", "direct")).lower()
+    if channel not in ("direct", "room") or agent.get("direct") is None:
+        channel = "room"
     controller.connect()
     audit.write({"event": "session_start", "handle": agent["handle"],
                  "rooms": poller.rooms, "version": AGENT_VERSION,
+                 "channel": channel,
                  "allowed_roots": agent["config"]["allowed_roots"]})
-    print("[pc-agent] v%s 시작 · 핸들 %s · %s초 폴링 · 방 %s"
-          % (AGENT_VERSION, agent["handle"], interval, ",".join(poller.rooms)))
+    print("[pc-agent] v%s 시작 · 핸들 %s · 채널 %s%s"
+          % (AGENT_VERSION, agent["handle"], channel,
+             " (롱폴링)" if channel == "direct"
+             else " · %s초 폴링 · 방 %s" % (interval, ",".join(poller.rooms))))
     print("[pc-agent] 허용 폴더: %s" % ", ".join(agent["config"]["allowed_roots"]))
     print("[pc-agent] 온디맨드 실행입니다. 끄려면 배지의 '연결 끊기' 또는 Ctrl+C.")
 
@@ -269,21 +284,35 @@ def run_poll_loop(agent: dict, *, interval: float, once: bool = False,
             if not controller.status.accepting:
                 break
             try:
-                report = poller.poll_once()
-                if report.commands:
+                if channel == "direct":
+                    try:
+                        done, errors = agent["direct"].poll_once()
+                    except HubError as exc:
+                        if exc.status == 404:
+                            # 구버전 허브(직접 채널 없음)면 이번 세션만 방 경유로 폴백
+                            channel = "room"
+                            print("[pc-agent] 허브에 직접 채널이 없어 단톡방 경유로 폴백합니다.")
+                            audit.write({"event": "direct_fallback_room"})
+                            continue
+                        raise
+                    commands, errors_list = done, errors
+                else:
+                    report = poller.poll_once()
+                    commands, errors_list = report.commands, report.errors
+                if commands:
                     controller.note_idle()
-                    print("[pc-agent] 명령 %d건 처리 · 결과 %d건" % (report.commands, len(report.results)))
-                if report.errors:
+                    print("[pc-agent] 명령 %d건 처리 (%s)" % (commands, channel))
+                if errors_list:
                     hub_failures += 1
-                    controller.note_error("; ".join(report.errors[:2]))
-                    print("[pc-agent] 허브 오류: %s" % "; ".join(report.errors[:2]))
+                    controller.note_error("; ".join(errors_list[:2]))
+                    print("[pc-agent] 허브 오류: %s" % "; ".join(errors_list[:2]))
                 else:
                     if hub_failures:
                         print("[pc-agent] 허브 연결 회복 (실패 %d회 뒤)" % hub_failures)
                         audit.write({"event": "hub_recovered",
                                      "failures": hub_failures})
                     hub_failures = 0
-                    if report.commands == 0:
+                    if commands == 0:
                         controller.note_idle()
             except Exception as exc:  # 폴링 한 번의 실패가 프로세스를 죽이지 않게
                 hub_failures += 1
@@ -298,7 +327,10 @@ def run_poll_loop(agent: dict, *, interval: float, once: bool = False,
                 break
             # 허브가 안 닿을 땐 간격을 늘려 재시도하되, 절대 포기하지 않는다.
             # 모니터 off·네트워크 일시 단절 뒤에도 스스로 회복해야 한다.
-            wait = interval * min(2 ** hub_failures, 10) if hub_failures else interval
+            if channel == "direct" and not hub_failures:
+                wait = 0.1  # 롱폴링 자체가 대기 역할
+            else:
+                wait = interval * min(2 ** hub_failures, 10) if hub_failures else interval
             for _ in range(int(max(1, wait * 10))):
                 if stop["flag"]:
                     break

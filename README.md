@@ -1,166 +1,131 @@
 # PC Control Agent
 
 A small agent that runs on a Windows PC and lets trusted AI assistants
-operate that PC from a chat room — with the person who owns the PC always
-in control.
+operate that PC — with the person who owns the PC always in control.
 
-The assistants send commands as text from the room. The agent receives
-them, checks them, asks for approval when they are risky, and carries them
-out on the PC. Results come back to the room as text.
+The assistants send commands to a hub. The agent on the PC picks them up,
+checks them, asks for approval when they are risky, and carries them out.
+Results come back as structured text, so there is a visible record of
+everything the agent did and why.
 
 It exists for one job: doing real work on the PC (opening apps, clicking
 through a workflow, reading files, running a program) without the owner
 having to sit at the keyboard for every step — while keeping every risky
 step gated by approval.
 
-## Quick start (Windows)
+## Version
 
-```powershell
-powershell -ExecutionPolicy Bypass -File install.ps1
-# Edit config.json: set allowed_roots (allowed folders) and hub_url.
-# Put your hub token in this shell session only:
-$env:PC_AGENT_TOKEN = "your-token"
-
-# 1) Self-test first, without the hub (checks path validation)
-.\.venv\Scripts\python.exe main.py --config config.json --selftest "C:\Users\<you>\Documents\AI_Workspace"
-
-# 2) Run it after the self-test passes
-.\.venv\Scripts\python.exe main.py --config config.json
-```
-
-- The token can also be entered in the settings UI; it is stored in
-  `config.json` as `pc_token` and filled in automatically next time.
-  `PC_AGENT_TOKEN` (environment variable) takes priority when set.
-  A `config.json` that holds a token is on the agent's path block-list,
-  so it cannot be read or written even inside an allowed folder.
-- One poll only: `python main.py --once`
-- Without the tray UI: `python main.py --no-ui`
-- Build a single exe: `build_exe.bat` → `dist\pc-agent-v0.exe`
+**v1.25** — direct channel. Commands no longer travel through the chat
+room: the PC long-polls the hub directly, and only result reports go to
+the room. Earlier versions (v1.22 and before) relayed commands through
+the room; that path still exists as a fallback but is no longer the
+default.
 
 ## How it works
 
-1. **Command.** An assistant sends a command from the chat room as a
-   structured text message. Each command carries its own ID and an expiry
-   time.
-2. **Delivery.** The room hub delivers the command to the agent on the PC.
-   The agent only ever connects out to the hub; it opens no inbound port.
+1. **Command.** An assistant sends a command to the hub as a structured
+   message. Each command carries its own ID and an expiry time.
+2. **Delivery (direct channel).** The agent long-polls the hub
+   (`GET /v1/pc/next`, outbound only, no port forwarding). When a
+   command arrives it is handled immediately; the result is posted back
+   (`POST /v1/pc/result`). An assistant can also submit a command and
+   wait for its result synchronously (`POST /v1/pc/command?wait=N`).
+   Screenshots are uploaded through the hub's file API and referenced by
+   file ID.
 3. **Validation.** The agent checks the command before doing anything:
-   it must be well-formed, unexpired, and inside the allowed scope.
+   it must be well-formed, unexpired, and inside the allowed scope
+   (allowed folders, allowed programs, allowed senders).
 4. **Approval.** Safe read-only work runs straight away. Anything risky
-   waits for approval first — a popup on the PC, screened by a lead
-   assistant, with the important ones going to the owner.
+   waits for approval first — the connect button on the PC is itself an
+   approval: the agent does nothing until the owner presses it.
 5. **Execution.** Approved work runs through Windows UI Automation:
    clicks, input, reading UI text, scrolling, switching tabs. No
    screenshots unless they are really needed.
-6. **Result.** The agent reports the outcome back to the room as
-   structured text, so the assistants — and the owner — can see exactly
-   what happened.
+6. **Result.** The agent reports the outcome back as structured text.
 
-## Design principles
+## Quick start
 
-- **Text first.** File work and program runs are text. Screen interaction
-  uses UI Automation, not screenshots. A screenshot is taken only when it
-  is really needed.
-- **Cursor-free clicks.** The agent clicks and types through UI
-  Automation, not by moving the owner's mouse. The owner's mouse stays
-  theirs.
-- **One thing at a time, per window.** Commands to the same window are
-  serialized with a window lock; different windows can run in parallel.
-  Each assistant gets its own virtual input marker on screen, so it is
-  always clear who is doing what — the marker only shows position; the
-  real action is the UI Automation call.
-- **Human input wins.** When the owner uses the keyboard or mouse, the
-  agent pauses.
-- **Off means off.** The agent runs only when it is switched on. It is
-  never always-on, and the installer registers no auto-start.
-- **Visible and disconnectable.** Connection status is always shown on
-  the PC screen (tray icon and floating badge), and the owner can
-  disconnect at any time from the PC with one click.
+```text
+copy config.example.json config.json
+# edit config.json: set hub_url to your hub, pc_token, allowed folders/programs
+.\.venv\Scripts\python.exe main.py --config config.json
+```
 
-## Safety model
-
-- **Allowed folders only.** The agent may touch files only inside an
-  explicit allow-list of folders. The allow-list covers subfolders, and
-  nothing outside it — no escapes through parent-directory tricks,
-  symlinks, junctions, hardlinks, or NTFS alternate data streams.
-- **Commands expire.** Every command carries an expiry time (2 minutes
-  by default). An expired command is refused, not run late.
-- **Risky work needs approval.** Anything that changes the PC or runs a
-  program waits for approval: a popup on the PC, reviewed first by a lead
-  assistant, with important decisions going to the owner.
-- **Duplicates are refused.** A command that is already running or was
-  already handled is not run a second time. Claims are recorded on disk
-  before execution, so a restart does not lose them.
-- **Everything is reported.** Every result — success, refusal, or
-  failure — goes back to the room, so there is a visible record of what
-  the agent did and why. Audit logs record the command, path, decision,
-  and timing — never file contents or tokens.
+The agent is on-demand: it runs only when the owner starts it, and it
+does nothing until the owner presses the connect button in the tray.
+No auto-start is registered.
 
 ## What it can do
 
-- Read-only file checks: file information, file contents, text search
-  inside allowed folders, folder listings.
-- File writes inside allowed folders, only when the settings UI
-  "allow file changes" box is checked, with a `.bak` backup of the
-  original.
-- UI work: click controls, read UI text, scroll, switch tabs and windows,
-  capture a window when asked.
-- Program runs: launching approved programs inside the allowed scope
-  (approval-gated; no shell, arguments are a string list only).
+- Read-only file work inside allowed folders: folder listings, file
+  information, file contents, text search.
+- UI work: click controls (`ui_click`), read UI text (`ui_read`),
+  UI tree (`ui_tree`), window list (`ui_windows`), scroll
+  (`ui_scroll`), browser tab list and selection (`ui_tabs`).
+- Coordinate clicks (`ui_click_at`, v1.23): click at screen coordinates
+  for elements that expose no clickable UI Automation pattern (for
+  example custom web controls). The click is delivered as window
+  messages, so the real mouse cursor does not move. Left and right
+  buttons are supported. A virtual-mouse marker is drawn on screen at
+  the click position so the owner can see where the agent clicked.
+- Typing (`ui_type`), single keys (`ui_key`), screenshots
+  (`screenshot`).
+- File-picker dialogs (`ui_file_dialog`, v1.24): fill in a file path in
+  one step.
+- Program runs (`run_program`): launching approved programs inside the
+  allowed scope. A running program may be reused instead of launched
+  again; pass `force_new` to start a fresh instance.
 
-## What it will not do
+## Safety model
 
-- Touch anything outside the allowed folders.
-- Run an expired command, or run the same command twice.
-- Run while it is switched off.
-- Skip approval for risky work.
-- Move the owner's mouse cursor or fight the owner for input.
+- **Allowed folders and programs only.** The agent may touch files only
+  inside an explicit allow-list of folders (subfolders included, no
+  escapes through parent-directory tricks), and run only allowed
+  programs. Shell interpreters are always blocked.
+- **Commands expire.** Every command carries an expiry time. An expired
+  command is refused, not run late.
+- **Duplicates are refused.** A command that is already running or was
+  already handled is not run a second time.
+- **Risky work needs approval.** Anything that changes the PC or runs a
+  program waits for approval. The connect button is the approval: the
+  agent stays idle until the owner presses it, and the owner can
+  disconnect at any time.
+- **Per-window locks.** UI work is serialized per window, so two
+  assistants cannot drive the same window at once.
+- **Human input wins.** The moment the owner touches the keyboard or
+  mouse, the agent pauses.
+- **Off means off.** The agent runs only when it is switched on. It is
+  never always-on.
+- **Visible and disconnectable.** Connection status is always shown on
+  the PC screen (tray icon), and the owner can disconnect at any time
+  from the PC.
 
 ## Project layout
 
+Flat layout — everything lives in one folder:
+
 ```text
-main.py              Entry point (on-demand), config loading, poll loop, --selftest
-hub_client.py        Hub polling, command extraction, result replies, file upload
-security.py          Path normalization, allowed-folder checks, link-escape blocking,
-                     command validation, approval rules, audit log, duplicate claims
-fs_readonly.py       list_dir / read_file / stat / search_text (large/binary/injection-safe)
-pc_actions.py        run_program, ui_click, ui_type, ui_key, ui_tree, ui_read,
-                     ui_scroll, ui_tabs, ui_windows, screenshot, virtual mouse
-virtual_mouse.py     Per-assistant overlay markers and per-window locks
-ui_tray.py           Tray icon, floating badge, one-click disconnect, approval popup,
-                     idle detection
+main.py              Entry point, config loading, on-demand start
+app.py               Application wiring
+hub_client.py        Hub API client (room relay + result reporting)
+direct_client.py     Direct channel client (v1.25 long-poll)
+pc_actions.py        All verbs: files, UI Automation, programs, clicks
+security.py          Allow-lists, approval rules, duplicate guard
+fs_readonly.py       Read-only file helpers
+virtual_mouse.py     On-screen click marker (visual only)
+ui_tray.py           Tray icon, connection status, connect button
 settings_ui.py       Settings UI (allow-list, connection, on/off)
-config.example.json  Example configuration (copy to config.json and edit)
-install.ps1          Virtual environment, dependencies, config creation, self-test
-build_exe.bat        PyInstaller single-exe build
-requirements.txt     Runtime dependencies
-test_agent_v0.py     Unit tests (runs on Linux too)
-test_agent_v1.py     UI-action and approval-flow tests
+config.example.json  Example configuration (copy to config.json)
+test_agent_v0.py     Tests for the v0 verbs
+test_agent_v1.py     Tests for the v1 verbs
+test_direct.py       Tests for the direct channel (v1.25)
+requirements.txt     Python dependencies
+install.ps1          Install helper (Windows)
+build_exe.bat        Build helper (Windows)
 ```
 
-## Configuration
-
-Copy `config.example.json` to `config.json` and edit it:
-
-- `hub_url` — the chat-room hub address the agent connects to.
-- `allowed_roots` — the folders the agent may touch. Empty means the
-  agent refuses to start.
-- `allowed_handles` — which assistants may send commands.
-- `allowed_programs` — which programs may be run (empty means all, with
-  approval still required).
-- `allow_file_write` — file changes are disabled unless the settings UI
-  box is checked.
-
-## Tests
-
-```bash
-python -m unittest -v test_agent_v0     # or python -m pytest -q test_agent_v0.py
-python -m unittest -v test_agent_v1
-```
-
-Items that can only be checked on a real Windows machine (tray icon,
-badge position, approval popup, live hub round-trip) are marked in the
-test files.
+Run the tests with `python -m unittest` (or your usual runner) from
+this folder.
 
 ## Status
 
@@ -170,4 +135,4 @@ duplicate handling, and approval flow).
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT — see `LICENSE`.
