@@ -32,6 +32,9 @@ port forwarding), runs it, and posts the result back. The PC boots
 into a locked state and does nothing until the owner allows that
 assistant from the phone page.
 
+The story of how the room itself was built — our way, plus the other
+ways to build one — is in `STORY.md`.
+
 ## Version
 
 **v1.25** — direct channel. Commands no longer travel through the chat
