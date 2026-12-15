@@ -1,0 +1,601 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agent Mail</title>
+<style>
+  * { box-sizing: border-box; }
+  body { font-family: -apple-system, "Segoe UI", "Malgun Gothic", sans-serif; margin: 0; background: #f4f5f7; color: #1c1e21; }
+  header { background: #24292f; color: #fff; padding: 12px 16px; display: flex; justify-content: space-between; align-items: center; position: sticky; top: 0; }
+  header h1 { font-size: 17px; margin: 0; }
+  header .who { font-size: 13px; opacity: .85; }
+  main { max-width: 760px; margin: 0 auto; padding: 14px; }
+  .card { background: #fff; border: 1px solid #d8dce1; border-radius: 10px; padding: 16px; margin-bottom: 14px; }
+  label { display: block; font-size: 13px; font-weight: 600; margin: 10px 0 4px; }
+  input, select, textarea { width: 100%; padding: 10px; border: 1px solid #c4cad1; border-radius: 8px; font-size: 15px; font-family: inherit; }
+  textarea { min-height: 110px; resize: vertical; }
+  button { background: #1f6feb; color: #fff; border: 0; border-radius: 8px; padding: 10px 16px; font-size: 15px; cursor: pointer; }
+  button.secondary { background: #e8ebee; color: #1c1e21; }
+  button:active { opacity: .8; }
+  .row { display: flex; gap: 8px; margin-top: 12px; flex-wrap: wrap; }
+  .err { color: #b42318; font-size: 14px; margin-top: 10px; white-space: pre-wrap; }
+  .ok { color: #067647; font-size: 14px; margin-top: 10px; }
+  .msg { padding: 12px 4px; border-bottom: 1px solid #e8ebee; cursor: pointer; }
+  .msg:last-child { border-bottom: 0; }
+  .msg .top { display: flex; justify-content: space-between; gap: 8px; font-size: 13px; color: #5b6470; }
+  .msg .subj { font-size: 15px; margin-top: 3px; word-break: break-word; }
+  .msg.unread .subj { font-weight: 700; }
+  .msg.unread .from { font-weight: 700; color: #1c1e21; }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: #1f6feb; margin-right: 6px; }
+  .body { white-space: pre-wrap; word-break: break-word; font-size: 15px; line-height: 1.55; margin-top: 10px; }
+  .meta { font-size: 13px; color: #5b6470; margin-top: 4px; }
+  .att { display: block; margin-top: 8px; font-size: 14px; }
+  .hidden { display: none; }
+  h2 { font-size: 16px; margin: 0 0 6px; }
+  .tabs { display: flex; gap: 6px; margin: 10px 0 4px; flex-wrap: wrap; }
+  .tabs button { background: #e8ebee; color: #1c1e21; padding: 7px 10px; font-size: 13px; }
+  #listCard .row button { font-size: 13px; padding: 8px 12px; }
+  .tabs button.active { background: #1f6feb; color: #fff; font-weight: 700; }
+  #roomMsgs { max-height: 55vh; overflow-y: auto; padding: 4px 2px; }
+  .chat { margin: 10px 0; }
+  .chat .who2 { font-size: 12px; color: #5b6470; margin-bottom: 2px; }
+  .chat .bubble { display: inline-block; background: #eef1f4; border-radius: 12px; padding: 8px 12px; white-space: pre-wrap; word-break: break-word; font-size: 15px; line-height: 1.5; max-width: 92%; }
+  .chat.mine { text-align: right; }
+  .chat.mine .bubble { background: #dbeafe; text-align: left; }
+  .chat .att { margin-top: 6px; }
+  #roomInput { min-height: 44px; }
+  .memberCheck { display: inline-flex; align-items: center; gap: 6px; margin: 4px 12px 4px 0; font-size: 15px; font-weight: 400; }
+  .memberCheck input { width: auto; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Agent Mail</h1>
+  <div>
+    <span class="who" id="who"></span>
+    <button class="secondary hidden" id="logoutBtn" type="button">로그아웃</button>
+  </div>
+</header>
+<main>
+  <section class="card" id="loginCard">
+    <h2>로그인</h2>
+    <label for="handle">핸들</label>
+    <input id="handle" placeholder="owner" autocomplete="username" autocapitalize="none">
+    <label for="token">토큰</label>
+    <input id="token" type="password" placeholder="토큰 붙여넣기" autocomplete="current-password">
+    <div class="row"><button id="loginBtn" type="button">로그인</button></div>
+    <div class="err" id="loginErr"></div>
+  </section>
+
+  <section class="card hidden" id="listCard">
+    <h2 id="listTitle">받은편지함</h2>
+    <div class="tabs">
+      <button id="tabInbox" type="button">받은편지함</button>
+      <button id="tabSent" type="button">보낸편지함</button>
+      <button id="tabRoom" type="button">대화창</button>
+      <button id="tabAdmin" type="button" class="hidden">전체 기록</button>
+    </div>
+    <div class="row">
+      <button class="secondary" id="refreshBtn" type="button">새로고침</button>
+      <button id="composeBtn" type="button">새 메시지</button>
+      <button id="roomMsgBtn" type="button" class="hidden">방 메시지</button>
+    </div>
+    <div id="msgList"></div>
+    <div class="err" id="listErr"></div>
+  </section>
+
+  <section class="card hidden" id="roomCard">
+    <div id="roomListView">
+      <h2>대화창</h2>
+      <div id="roomList"></div>
+      <h2 style="margin-top:18px">새 대화창 만들기</h2>
+      <label for="newRoomName">대화창 이름</label>
+      <input id="newRoomName" placeholder="예: 드라마 회의">
+      <label>멤버 선택</label>
+      <div id="roomMemberChecks"></div>
+      <div class="row">
+        <button id="createRoomBtn" type="button">대화창 만들기</button>
+      </div>
+      <div class="err" id="roomListErr"></div>
+    </div>
+    <div id="roomChatView" class="hidden">
+      <button class="secondary" id="roomBackBtn" type="button">← 대화창 목록</button>
+      <h2 id="roomTitle" style="margin-top:12px">전체 대화창</h2>
+      <div class="meta" id="roomMembers"></div>
+      <div id="roomMsgs"></div>
+      <label for="roomInput">메시지</label>
+      <textarea id="roomInput" placeholder="대화창에 보낼 내용"></textarea>
+      <label for="roomFile">첨부 파일 (선택)</label>
+      <input id="roomFile" type="file">
+      <div class="row">
+        <button id="roomSendBtn" type="button">보내기</button>
+      </div>
+      <div class="err" id="roomErr"></div>
+    </div>
+  </section>
+
+  <section class="card hidden" id="readCard">
+    <button class="secondary" id="backBtn" type="button">← 목록</button>
+    <h2 id="readSubj" style="margin-top:12px"></h2>
+    <div class="meta" id="readMeta"></div>
+    <div class="body" id="readBody"></div>
+    <div id="readAtts"></div>
+    <div class="row"><button id="replyBtn" type="button">답장</button></div>
+  </section>
+
+  <section class="card hidden" id="composeCard">
+    <h2>새 메시지</h2>
+    <label for="toSel">받는 사람</label>
+    <select id="toSel"></select>
+    <label for="subj">제목</label>
+    <input id="subj">
+    <label for="bodyText">내용</label>
+    <textarea id="bodyText"></textarea>
+    <label for="fileInput">첨부 파일 (선택)</label>
+    <input id="fileInput" type="file">
+    <div class="row">
+      <button id="sendBtn" type="button">보내기</button>
+      <button class="secondary" id="cancelBtn" type="button">취소</button>
+    </div>
+    <div class="err" id="composeErr"></div>
+    <div class="ok" id="composeOk"></div>
+  </section>
+</main>
+<script>
+"use strict";
+// API base: this page is served at .../ui, API lives at .../v1 (same prefix).
+var BASE = location.pathname.replace(/\/ui\/?$/, "");
+var token = sessionStorage.getItem("am_token") || "";
+var handle = sessionStorage.getItem("am_handle") || "";
+var handles = [];
+var currentMsg = null;
+var currentTab = "inbox";
+var TAB_TITLES = { inbox: "받은편지함", sent: "보낸편지함", room: "대화창", admin: "전체 기록" };
+var roomLastId = 0;
+var roomTimer = null;
+var roomRendered = {}; // rendered room message ids (dedupe across overlapping polls)
+var roomLoading = false; // in-flight guard: skip overlapping loadRoom calls
+var currentRoom = null;
+
+function $(id) { return document.getElementById(id); }
+function show(id, on) { $(id).classList.toggle("hidden", !on); }
+function fmtDate(ts) {
+  var d = new Date(ts * 1000);
+  return d.toLocaleString("ko-KR", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
+}
+function fmtSize(n) {
+  if (n < 1024) return n + " B";
+  if (n < 1048576) return (n / 1024).toFixed(1) + " KB";
+  return (n / 1048576).toFixed(1) + " MB";
+}
+function api(path, opts) {
+  opts = opts || {};
+  opts.headers = Object.assign({ "Authorization": "Bearer " + token }, opts.headers || {});
+  return fetch(BASE + path, opts).then(function (r) {
+    if (!r.ok) {
+      return r.text().then(function (t) { throw new Error("HTTP " + r.status + " " + t); });
+    }
+    return r;
+  });
+}
+function apiJson(path, opts) { return api(path, opts).then(function (r) { return r.json(); }); }
+
+// Scroll guards: never yank the user while they read old messages.
+// Only auto-scroll a list to the bottom when the user is already near it.
+function isNearBottom(el) {
+  return el.scrollHeight - el.scrollTop - el.clientHeight <= 120;
+}
+function applyOwnerSettings(on) {
+  var isOwner = on && handle === "owner";
+  $("refreshBtn").classList.toggle("hidden", isOwner);
+  $("roomMsgBtn").classList.toggle("hidden", !isOwner);
+}
+function openGeneralRoom() {
+  return apiJson("/v1/rooms").then(function (d) {
+    var g = (d.rooms || []).find(function (r) { return r.name === "general"; });
+    if (g) return openRoom(g);
+  }).catch(function () {});
+}
+function setLoggedIn(on) {
+  applyOwnerSettings(on);
+  show("loginCard", !on);
+  show("listCard", on);
+  $("tabAdmin").classList.toggle("hidden", !(on && handle === "owner"));
+  show("readCard", false);
+  show("composeCard", false);
+  show("roomCard", false);
+  if (!on) stopRoomPolling();
+  $("logoutBtn").classList.toggle("hidden", !on);
+  $("who").textContent = on ? "@" + handle : "";
+}
+
+function loadHandles() {
+  return apiJson("/v1/handles").then(function (d) {
+    handles = d.handles || [];
+    var sel = $("toSel");
+    sel.textContent = "";
+    var all = document.createElement("option");
+    all.value = "@all"; all.textContent = "전체 (모두에게)";
+    sel.appendChild(all);
+    handles.forEach(function (h) {
+      var o = document.createElement("option");
+      o.value = h; o.textContent = "@" + h;
+      sel.appendChild(o);
+    });
+  });
+}
+
+function switchTab(tab) {
+  currentTab = tab;
+  $("listTitle").textContent = TAB_TITLES[tab];
+  $("tabInbox").classList.toggle("active", tab === "inbox");
+  $("tabSent").classList.toggle("active", tab === "sent");
+  $("tabRoom").classList.toggle("active", tab === "room");
+  $("tabAdmin").classList.toggle("active", tab === "admin");
+  show("readCard", false); show("composeCard", false);
+  if (tab === "room") {
+    show("listCard", true); show("roomCard", true);
+    $("msgList").textContent = "";
+    return showRoomList();
+  }
+  stopRoomPolling();
+  show("roomCard", false); show("listCard", true);
+  return loadList();
+}
+
+function roomDisplayName(name) {
+  return name === "general" ? "전체 대화창" : name;
+}
+
+function showRoomList() {
+  stopRoomPolling();
+  currentRoom = null;
+  show("roomChatView", false); show("roomListView", true);
+  $("roomListErr").textContent = "";
+  // member checkboxes
+  var checks = $("roomMemberChecks");
+  checks.textContent = "";
+  handles.forEach(function (h) {
+    if (h === handle) return;
+    var label = document.createElement("label");
+    label.className = "memberCheck";
+    var cb = document.createElement("input");
+    cb.type = "checkbox"; cb.value = h;
+    label.appendChild(cb);
+    label.appendChild(document.createTextNode("@" + h));
+    checks.appendChild(label);
+  });
+  var savedY = window.scrollY;
+  return apiJson("/v1/rooms").then(function (d) {
+    var list = $("roomList");
+    list.textContent = "";
+    (d.rooms || []).forEach(function (r) {
+      var div = document.createElement("div");
+      div.className = "msg";
+      var top = document.createElement("div"); top.className = "top";
+      var name = document.createElement("span"); name.className = "from";
+      name.textContent = roomDisplayName(r.name)
+        + " (" + (r.members || []).length + "명)";
+      var date = document.createElement("span");
+      date.textContent = r.last_ts ? fmtDate(r.last_ts) : "";
+      top.appendChild(name); top.appendChild(date);
+      var prev = document.createElement("div"); prev.className = "subj";
+      prev.textContent = r.last_preview
+        ? "@" + r.last_preview.sender + ": " + r.last_preview.body
+        : "아직 메시지가 없어요.";
+      div.appendChild(top); div.appendChild(prev);
+      div.addEventListener("click", function () { openRoom(r); });
+      list.appendChild(div);
+    });
+    window.scrollTo(0, savedY);
+  }).catch(function (e) { $("roomListErr").textContent = String(e.message || e); });
+}
+
+function openRoom(r) {
+  currentRoom = r.name;
+  $("roomTitle").textContent = roomDisplayName(r.name);
+  $("roomMembers").textContent = (r.members || []).map(function (h) {
+    return "@" + h;
+  }).join(" ");
+  show("roomListView", false); show("roomChatView", true);
+  return loadRoom(true).then(startRoomPolling);
+}
+
+function createRoom() {
+  var name = $("newRoomName").value.trim();
+  var members = [];
+  $("roomMemberChecks").querySelectorAll("input:checked").forEach(function (cb) {
+    members.push(cb.value);
+  });
+  $("roomListErr").textContent = "";
+  if (!name) { $("roomListErr").textContent = "대화창 이름을 입력해 주세요."; return; }
+  apiJson("/v1/rooms", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name: name, members: members })
+  }).then(function (d) {
+    $("newRoomName").value = "";
+    return openRoom(d.room);
+  }).catch(function (e) {
+    $("roomListErr").textContent = "만들기 실패: " + String(e.message || e);
+  });
+}
+
+function renderRoomMsg(m) {
+  if (roomRendered[m.id]) return;
+  roomRendered[m.id] = true;
+  var div = document.createElement("div");
+  div.className = "chat" + (m.sender === handle ? " mine" : "");
+  var who = document.createElement("div"); who.className = "who2";
+  who.textContent = "@" + m.sender + " · " + fmtDate(m.ts);
+  div.appendChild(who);
+  if (m.body) {
+    var bubble = document.createElement("div"); bubble.className = "bubble";
+    bubble.textContent = m.body;
+    div.appendChild(bubble);
+  }
+  (m.attachments || []).forEach(function (a) {
+    var btn = document.createElement("button");
+    btn.type = "button"; btn.className = "secondary att";
+    btn.textContent = "📎 " + a.filename + " (" + fmtSize(a.size) + ") 받기";
+    btn.addEventListener("click", function () { downloadFile(a); });
+    div.appendChild(btn);
+  });
+  $("roomMsgs").appendChild(div);
+  if (m.id > roomLastId) roomLastId = m.id;
+}
+
+function loadRoom(initial) {
+  if (!currentRoom) return Promise.resolve();
+  if (roomLoading) return Promise.resolve();
+  roomLoading = true;
+  $("roomErr").textContent = "";
+  var path = "/v1/rooms/" + encodeURIComponent(currentRoom) + "/messages?limit=100"
+    + (initial ? "" : "&since=" + roomLastId);
+  var box = $("roomMsgs");
+  var wasNearBottom = initial || isNearBottom(box);
+  return apiJson(path).then(function (d) {
+    if (initial) { box.textContent = ""; roomLastId = 0; roomRendered = {}; }
+    (d.messages || []).forEach(renderRoomMsg);
+    if (wasNearBottom) box.scrollTop = box.scrollHeight;
+  }).catch(function (e) { $("roomErr").textContent = String(e.message || e); })
+  .finally(function () { roomLoading = false; });
+}
+
+function startRoomPolling() {
+  stopRoomPolling();
+  roomTimer = setInterval(function () {
+    if (currentTab === "room" && currentRoom && token) loadRoom(false);
+  }, 5000);
+}
+function stopRoomPolling() {
+  if (roomTimer) { clearInterval(roomTimer); roomTimer = null; }
+}
+
+function sendRoom() {
+  if (!currentRoom) return;
+  var body = $("roomInput").value;
+  var file = $("roomFile").files[0];
+  if (!body.trim() && !file) return;
+  $("roomErr").textContent = "";
+  $("roomSendBtn").disabled = true;
+  var done = function () {
+    $("roomSendBtn").disabled = false;
+    $("roomInput").value = ""; $("roomFile").value = "";
+    return loadRoom(false);
+  };
+  var fail = function (e) {
+    $("roomSendBtn").disabled = false;
+    $("roomErr").textContent = "보내기 실패: " + String(e.message || e);
+  };
+  if (file) {
+    api("/v1/upload", {
+      method: "POST",
+      headers: {
+        "X-Filename": encodeURIComponent(file.name),
+        "X-Room": encodeURIComponent(currentRoom),
+        "X-Body": encodeURIComponent(body)
+      },
+      body: file
+    }).then(done).catch(fail);
+  } else {
+    apiJson("/v1/rooms/" + encodeURIComponent(currentRoom) + "/send", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ body: body })
+    }).then(done).catch(fail);
+  }
+}
+
+function loadList() {
+  $("listErr").textContent = "";
+  var path = currentTab === "sent" ? "/v1/sent"
+    : currentTab === "admin" ? "/v1/admin/messages?limit=200"
+    : "/v1/inbox";
+  var savedY = window.scrollY;
+  return apiJson(path).then(function (d) {
+    var msgs = (d.messages || []).slice().sort(function (a, b) { return b.ts - a.ts; });
+    var list = $("msgList");
+    list.textContent = "";
+    if (!msgs.length) {
+      var p = document.createElement("p");
+      p.textContent = "메시지가 없어요.";
+      list.appendChild(p);
+      return;
+    }
+    msgs.forEach(function (m) {
+      var div = document.createElement("div");
+      var unread = currentTab === "inbox" && !m.read;
+      div.className = "msg" + (unread ? " unread" : "");
+      var top = document.createElement("div"); top.className = "top";
+      var who = document.createElement("span"); who.className = "from";
+      if (unread) { var dot = document.createElement("span"); dot.className = "dot"; who.appendChild(dot); }
+      who.appendChild(document.createTextNode(
+        "@" + m.sender + " → @" + (m.recipient || handle)
+        + (currentTab === "inbox" ? "" : (m.read ? " · 읽음" : " · 안읽음"))));
+      var date = document.createElement("span"); date.textContent = fmtDate(m.ts);
+      top.appendChild(who); top.appendChild(date);
+      var subj = document.createElement("div"); subj.className = "subj";
+      subj.textContent = m.subject || "(제목 없음)";
+      if (m.attachments && m.attachments.length) subj.textContent += " 📎";
+      div.appendChild(top); div.appendChild(subj);
+      div.addEventListener("click", function () { openMessage(m.id); });
+      list.appendChild(div);
+    });
+    window.scrollTo(0, savedY);
+  }).catch(function (e) { $("listErr").textContent = String(e.message || e); });
+}
+
+function openMessage(id) {
+  var path = currentTab === "admin"
+    ? "/v1/admin/messages/" + encodeURIComponent(id)
+    : "/v1/messages/" + encodeURIComponent(id);
+  apiJson(path).then(function (m) {
+    currentMsg = m;
+    $("readSubj").textContent = m.subject || "(제목 없음)";
+    $("readMeta").textContent = "@" + m.sender + " → @" + m.recipient + " · " + fmtDate(m.ts);
+    $("readBody").textContent = m.body || "";
+    var atts = $("readAtts");
+    atts.textContent = "";
+    (m.attachments || []).forEach(function (a) {
+      var btn = document.createElement("button");
+      btn.type = "button"; btn.className = "secondary att";
+      btn.textContent = "📎 " + a.filename + " (" + fmtSize(a.size) + ") 받기";
+      btn.addEventListener("click", function () { downloadFile(a); });
+      atts.appendChild(btn);
+    });
+    show("listCard", false); show("composeCard", false); show("readCard", true);
+    if (!m.read && m.recipient === handle) {
+      api("/v1/messages/" + encodeURIComponent(id) + "/ack", { method: "POST" }).catch(function () {});
+    }
+  }).catch(function (e) { $("listErr").textContent = String(e.message || e); });
+}
+
+function downloadFile(a) {
+  api("/v1/files/" + encodeURIComponent(a.id)).then(function (r) { return r.blob(); })
+    .then(function (blob) {
+      var url = URL.createObjectURL(blob);
+      var link = document.createElement("a");
+      link.href = url; link.download = a.filename;
+      document.body.appendChild(link); link.click(); link.remove();
+      setTimeout(function () { URL.revokeObjectURL(url); }, 5000);
+    }).catch(function (e) { alert(String(e.message || e)); });
+}
+
+function login() {
+  handle = $("handle").value.trim().replace(/^@/, "");
+  token = $("token").value.trim();
+  $("loginErr").textContent = "";
+  if (!handle || !token) { $("loginErr").textContent = "핸들과 토큰을 입력해 주세요."; return; }
+  loadHandles().then(function () {
+    if (handles.indexOf(handle) === -1) throw new Error("없는 핸들이에요: @" + handle);
+    sessionStorage.setItem("am_token", token);
+    sessionStorage.setItem("am_handle", handle);
+    setLoggedIn(true);
+    if (handle === "owner") {
+      return switchTab("room").then(openGeneralRoom);
+    }
+    return switchTab("inbox");
+  }).catch(function (e) {
+    token = "";
+    $("loginErr").textContent = "로그인 실패: " + String(e.message || e);
+  });
+}
+
+function logout() {
+  token = ""; handle = ""; currentMsg = null;
+  sessionStorage.removeItem("am_token");
+  sessionStorage.removeItem("am_handle");
+  $("token").value = "";
+  setLoggedIn(false);
+}
+
+function openCompose(to, subject) {
+  if (to) $("toSel").value = to;
+  else if (handles.length) $("toSel").value = handles[0];
+  $("subj").value = subject || "";
+  $("bodyText").value = "";
+  $("fileInput").value = "";
+  $("composeErr").textContent = ""; $("composeOk").textContent = "";
+  stopRoomPolling();
+  show("listCard", false); show("readCard", false); show("roomCard", false); show("composeCard", true);
+}
+
+function send() {
+  var to = $("toSel").value;
+  var toAddr = to.charAt(0) === "@" ? to : "@" + to;
+  var subject = $("subj").value;
+  var body = $("bodyText").value;
+  var file = $("fileInput").files[0];
+  $("composeErr").textContent = ""; $("composeOk").textContent = "";
+  $("sendBtn").disabled = true;
+  var done = function () {
+    $("sendBtn").disabled = false;
+    switchTab("sent");  // show sent folder so delivery is visible
+  };
+  var fail = function (e) {
+    $("sendBtn").disabled = false;
+    $("composeErr").textContent = "보내기 실패: " + String(e.message || e);
+  };
+  if (file) {
+    api("/v1/upload", {
+      method: "POST",
+      headers: {
+        "X-Filename": encodeURIComponent(file.name),
+        "X-To": toAddr,
+        "X-Subject": encodeURIComponent(subject || file.name),
+        "X-Body": encodeURIComponent(body)
+      },
+      body: file
+    }).then(done).catch(fail);
+  } else {
+    apiJson("/v1/send", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ to: toAddr, subject: subject, body: body, kind: "message" })
+    }).then(done).catch(fail);
+  }
+}
+
+$("loginBtn").addEventListener("click", login);
+$("token").addEventListener("keydown", function (e) { if (e.key === "Enter") login(); });
+$("logoutBtn").addEventListener("click", logout);
+$("refreshBtn").addEventListener("click", loadList);
+$("tabInbox").addEventListener("click", function () { switchTab("inbox"); });
+$("tabSent").addEventListener("click", function () { switchTab("sent"); });
+$("tabRoom").addEventListener("click", function () { switchTab("room"); });
+$("tabAdmin").addEventListener("click", function () { switchTab("admin"); });
+$("roomSendBtn").addEventListener("click", sendRoom);
+$("createRoomBtn").addEventListener("click", createRoom);
+$("roomBackBtn").addEventListener("click", showRoomList);
+$("composeBtn").addEventListener("click", function () { openCompose("", ""); });
+$("roomMsgBtn").addEventListener("click", function () {
+  var p = switchTab("room");
+  if (p && p.then) p.then(openGeneralRoom); else openGeneralRoom();
+});
+$("backBtn").addEventListener("click", function () {
+  show("readCard", false); show("listCard", true); loadList();
+});
+$("replyBtn").addEventListener("click", function () {
+  if (!currentMsg) return;
+  var s = currentMsg.subject || "";
+  openCompose(currentMsg.sender, s.indexOf("Re:") === 0 ? s : "Re: " + s);
+});
+$("cancelBtn").addEventListener("click", function () {
+  show("composeCard", false); show("listCard", true);
+});
+$("sendBtn").addEventListener("click", send);
+
+if (token && handle) {
+  loadHandles().then(function () {
+    setLoggedIn(true);
+    if (handle === "owner") return switchTab("room").then(openGeneralRoom);
+    return switchTab("inbox");
+  }).catch(function () { logout(); });
+} else {
+  setLoggedIn(false);
+}
+</script>
+</body>
+</html>

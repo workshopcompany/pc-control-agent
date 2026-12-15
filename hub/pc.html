@@ -1,0 +1,224 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PC 접속 허용</title>
+<style>
+  * { box-sizing: border-box; }
+  body { font-family: -apple-system, "Segoe UI", "Malgun Gothic", sans-serif;
+         margin: 0; background: #f4f5f7; color: #1c1e21; }
+  header { background: #24292f; color: #fff; padding: 14px 16px; }
+  header h1 { font-size: 18px; margin: 0; }
+  main { max-width: 560px; margin: 0 auto; padding: 16px; }
+  .card { background: #fff; border-radius: 12px; padding: 16px;
+          box-shadow: 0 1px 3px rgba(0,0,0,.12); margin-bottom: 14px; }
+  .pcstate { font-size: 16px; font-weight: 700; }
+  .sub { color: #656d76; font-size: 13px; margin-top: 4px; }
+  .agent { display: flex; align-items: center; gap: 12px; padding: 12px 4px;
+           border-bottom: 1px solid #eaecef; }
+  .agent:last-child { border-bottom: none; }
+  .agent input[type=checkbox] { width: 26px; height: 26px; flex: none; }
+  .agent .name { font-size: 17px; font-weight: 600; }
+  .agent .handle { color: #656d76; font-size: 13px; }
+  .agent .remain { margin-left: auto; font-size: 13px; color: #1a7f37;
+                   font-weight: 700; white-space: nowrap; }
+  .agent .remain.off { color: #b0b7bf; font-weight: 400; }
+  label.dur { display: block; font-size: 14px; margin-bottom: 6px; }
+  select { width: 100%; font-size: 17px; padding: 10px; border-radius: 8px;
+           border: 1px solid #d0d7de; background: #fff; }
+  button { width: 100%; font-size: 17px; font-weight: 700; padding: 14px;
+           border: none; border-radius: 10px; margin-top: 10px; cursor: pointer; }
+  button.allow { background: #1a7f37; color: #fff; }
+  button.lock { background: #fff; color: #cf222e; border: 1px solid #cf222e; }
+  button:disabled { opacity: .5; }
+  input[type=password] { width: 100%; font-size: 16px; padding: 12px;
+           border-radius: 8px; border: 1px solid #d0d7de; }
+  .msg { font-size: 14px; margin-top: 10px; min-height: 18px; }
+  .msg.err { color: #cf222e; }
+  .msg.ok { color: #1a7f37; }
+  .hidden { display: none; }
+</style>
+</head>
+<body>
+<header><h1>🖥️ PC 접속 허용</h1></header>
+<main>
+  <div class="card hidden" id="loginCard">
+    <div class="pcstate">로그인</div>
+    <p class="sub">소유자 토큰을 입력하세요. 이 폰 브라우저에만 저장됩니다.</p>
+    <input type="password" id="tokenInput" placeholder="토큰" autocomplete="current-password">
+    <button class="allow" id="loginBtn">접속</button>
+    <div class="msg err" id="loginMsg"></div>
+  </div>
+
+  <div id="mainUI" class="hidden">
+    <div class="card">
+      <div class="pcstate" id="pcState">확인 중…</div>
+      <div class="sub" id="pcSub"></div>
+    </div>
+    <div class="card">
+      <div class="pcstate">AI 친구 접속 허용</div>
+      <p class="sub">체크한 AI만 아래 시간 동안 PC를 조작할 수 있어요. 무제한은 전부 잠금을 누를 때까지 유지돼요.
+         체크를 풀고 적용하면 바로 잠깁니다.</p>
+      <div id="agents"></div>
+    </div>
+    <div class="card">
+      <label class="dur" for="duration">허용 시간</label>
+      <select id="duration">
+        <option value="30">30분</option>
+        <option value="60" selected>1시간</option>
+        <option value="120">2시간</option>
+        <option value="240">4시간</option>
+        <option value="480">8시간</option>
+        <option value="720">12시간</option>
+        <option value="-1">무제한 (전부 잠금으로 끊을 때까지)</option>
+      </select>
+      <button class="allow" id="applyBtn">선택한 AI 허용</button>
+      <button class="lock" id="lockAllBtn">전부 잠금</button>
+      <div class="msg" id="msg"></div>
+    </div>
+  </div>
+</main>
+<script>
+"use strict";
+// 이 페이지는 /agent-mail/pc 또는 /pc 로 열립니다. API 접두사를 경로에서 구합니다.
+var BASE = location.pathname.replace(/\/pc\/?$/, "");
+var TOKEN_KEY = "pc_access_token";
+var state = null;
+
+function token() { return localStorage.getItem(TOKEN_KEY) || ""; }
+function api(method, path, body) {
+  return fetch(BASE + path, {
+    method: method,
+    headers: { "Authorization": "Bearer " + token(),
+               "Content-Type": "application/json" },
+    body: body ? JSON.stringify(body) : undefined
+  }).then(function (r) {
+    return r.json().catch(function () { return {}; }).then(function (d) {
+      return { status: r.status, data: d };
+    });
+  });
+}
+function fmtRemain(sec) {
+  if (sec <= 0) return "";
+  var h = Math.floor(sec / 3600), m = Math.ceil((sec % 3600) / 60);
+  return h > 0 ? ("남은 " + h + "시간 " + m + "분") : ("남은 " + m + "분");
+}
+function show(id, on) { document.getElementById(id).classList.toggle("hidden", !on); }
+
+function render() {
+  if (!state) return;
+  var pc = document.getElementById("pcState");
+  var sub = document.getElementById("pcSub");
+  if (state.pc_online) {
+    var anyAllowed = state.agents.some(function (a) { return a.allowed; });
+    pc.textContent = anyAllowed ? "🟢 PC 연결됨 · 일부 허용 중"
+                                : "🔒 PC 연결됨 · 잠금 상태";
+    sub.textContent = anyAllowed ? "" : "허용한 AI가 없어서 명령은 전부 거부돼요.";
+  } else {
+    pc.textContent = "⚪ PC 꺼져 있음 / 연결 안 됨";
+    sub.textContent = "PC를 켜면 자동으로 접속 대기해요. 미리 허용해 둘 수도 있어요.";
+  }
+  var box = document.getElementById("agents");
+  // 사용자가 체크를 바꾸는 중이면 다시 그리지 않음 (10초 새로고침이 입력을 지우지 않게)
+  var dirty = box.dataset.dirty === "1";
+  state.agents.forEach(function (a) {
+    var row = document.getElementById("row-" + a.handle);
+    if (!row) {
+      row = document.createElement("label");
+      row.className = "agent"; row.id = "row-" + a.handle;
+      row.innerHTML = '<input type="checkbox" id="chk-' + a.handle + '">' +
+        '<span><span class="name"></span><br><span class="handle"></span></span>' +
+        '<span class="remain"></span>';
+      row.querySelector(".name").textContent = a.name;
+      row.querySelector(".handle").textContent = "@" + a.handle;
+      row.querySelector("input").addEventListener("change", function () {
+        box.dataset.dirty = "1";
+      });
+      box.appendChild(row);
+    }
+    if (!dirty) row.querySelector("input").checked = a.allowed;
+    var rem = row.querySelector(".remain");
+    rem.textContent = a.allowed ? (a.unlimited ? "무제한 허용 중" : fmtRemain(a.remaining_seconds)) : "잠김";
+    rem.className = "remain" + (a.allowed ? "" : " off");
+  });
+}
+
+function refresh() {
+  if (!token()) { show("loginCard", true); show("mainUI", false); return; }
+  api("GET", "/v1/pc/access").then(function (r) {
+    if (r.status === 401 || r.status === 403) {
+      localStorage.removeItem(TOKEN_KEY);
+      show("loginCard", true); show("mainUI", false);
+      document.getElementById("loginMsg").textContent =
+        "토큰이 맞지 않아요. 소유자 토큰을 입력하세요.";
+      return;
+    }
+    state = r.data;
+    show("loginCard", false); show("mainUI", true);
+    render();
+  }).catch(function () {
+    document.getElementById("pcState").textContent = "⚠️ 허브에 연결 못 했어요";
+  });
+}
+
+function apply(grants, okText) {
+  var msg = document.getElementById("msg");
+  msg.className = "msg"; msg.textContent = "적용 중…";
+  api("POST", "/v1/pc/access", { grants: grants }).then(function (r) {
+    if (r.status !== 200) {
+      msg.className = "msg err";
+      msg.textContent = "실패: " + (r.data.error || r.status);
+      return;
+    }
+    state = r.data;
+    // 서버 응답이 요청과 다르면(예: 구버전 서버가 무제한 -1을 잠금으로 처리)
+    // 체크를 지우지 말고 오류로 알린다. 조용히 체크가 사라지는 것 방지.
+    var mismatch = (state.agents || []).some(function (a) {
+      return (grants[a.handle] !== 0) !== !!a.allowed;
+    });
+    if (mismatch) {
+      document.getElementById("agents").dataset.dirty = "1";
+      render();
+      msg.className = "msg err";
+      msg.textContent = "서버에 반영되지 않았어요. 새로고침 후 다시 눌러주세요.";
+      return;
+    }
+    document.getElementById("agents").dataset.dirty = "";
+    render();
+    msg.className = "msg ok"; msg.textContent = okText;
+  }).catch(function () {
+    msg.className = "msg err"; msg.textContent = "허브에 연결 못 했어요.";
+  });
+}
+
+document.getElementById("loginBtn").addEventListener("click", function () {
+  var v = document.getElementById("tokenInput").value.trim();
+  if (!v) return;
+  localStorage.setItem(TOKEN_KEY, v);
+  document.getElementById("tokenInput").value = "";
+  document.getElementById("loginMsg").textContent = "";
+  refresh();
+});
+document.getElementById("applyBtn").addEventListener("click", function () {
+  if (!state) return;
+  var minutes = parseInt(document.getElementById("duration").value, 10);
+  var grants = {};
+  state.agents.forEach(function (a) {
+    var chk = document.getElementById("chk-" + a.handle);
+    grants[a.handle] = (chk && chk.checked) ? minutes : 0;
+  });
+  apply(grants, "적용했어요.");
+});
+document.getElementById("lockAllBtn").addEventListener("click", function () {
+  if (!state) return;
+  var grants = {};
+  state.agents.forEach(function (a) { grants[a.handle] = 0; });
+  apply(grants, "전부 잠갔어요.");
+});
+
+refresh();
+setInterval(refresh, 10000);
+</script>
+</body>
+</html>

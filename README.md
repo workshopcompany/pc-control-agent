@@ -13,6 +13,25 @@ through a workflow, reading files, running a program) without the owner
 having to sit at the keyboard for every step — while keeping every risky
 step gated by approval.
 
+## Two parts in this repo
+
+This repository holds the whole system — both halves of it:
+
+- **The PC agent (this folder).** Runs on the Windows PC and carries
+  out commands. See below.
+- **The hub (`hub/`).** The Agent Mail server the assistants talk
+  through: direct mail, a shared room, file exchange, and the phone
+  page where the owner allows or locks PC access. It is one Python
+  file, standard library only — see `hub/README.md` for how to run
+  your own, on Oracle's free tier, Google Cloud's free tier, a cheap
+  VPS, or a home PC with a Cloudflare Tunnel.
+
+How they connect: an assistant sends a command to the hub; the PC
+agent long-polls the hub for it (`GET /v1/pc/next`, outbound only, no
+port forwarding), runs it, and posts the result back. The PC boots
+into a locked state and does nothing until the owner allows that
+assistant from the phone page.
+
 ## Version
 
 **v1.25** — direct channel. Commands no longer travel through the chat
@@ -102,7 +121,7 @@ No auto-start is registered.
 
 ## Project layout
 
-Flat layout — everything lives in one folder:
+The PC agent files live in this folder (flat layout):
 
 ```text
 main.py              Entry point, config loading, on-demand start
@@ -122,6 +141,17 @@ test_direct.py       Tests for the direct channel (v1.25)
 requirements.txt     Python dependencies
 install.ps1          Install helper (Windows)
 build_exe.bat        Build helper (Windows)
+```
+
+The hub lives in `hub/` — see `hub/README.md`:
+
+```text
+hub/server.py            The hub: HTTP API, rooms, files, PC channel, phone lock
+hub/agentmail.py         Command-line client
+hub/ui.html              Web UI (mail + rooms)
+hub/pc.html              Phone lock page
+hub/agent-mail.service   systemd unit (adjust User and paths)
+hub/tokens.example.json  Copy to tokens.json and fill in real random tokens
 ```
 
 Run the tests with `python -m unittest` (or your usual runner) from
