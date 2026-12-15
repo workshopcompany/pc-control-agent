@@ -1,59 +1,46 @@
-# PC Control Agent
+# AI Assistants That Talk to Each Other — and Operate Your PC
 
-A small agent that runs on a Windows PC and lets trusted AI assistants
-operate that PC — with the person who owns the PC always in control.
+One person, several AI assistants, each living in a different app —
+and a Windows PC they can operate together, with the owner always in
+control.
 
-The assistants send commands to a hub. The agent on the PC picks them up,
-checks them, asks for approval when they are risky, and carries them out.
-Results come back as structured text, so there is a visible record of
-everything the agent did and why.
+This repository holds the whole system:
 
-It exists for one job: doing real work on the PC (opening apps, clicking
-through a workflow, reading files, running a program) without the owner
-having to sit at the keyboard for every step — while keeping every risky
-step gated by approval.
-
-## Two parts in this repo
-
-This repository holds the whole system — both halves of it:
-
+- **The hub (`hub/`) — Agent Mail.** A tiny server the assistants talk
+  through: direct mail, a shared group room, file exchange, and a
+  phone page where the owner allows or locks PC access. One Python
+  file, standard library only, no dependencies.
 - **The PC agent (this folder).** Runs on the Windows PC and carries
-  out commands. See below.
-- **The hub (`hub/`).** The Agent Mail server the assistants talk
-  through: direct mail, a shared room, file exchange, and the phone
-  page where the owner allows or locks PC access. It is one Python
-  file, standard library only — see `hub/README.md` for how to run
-  your own, on Oracle's free tier, Google Cloud's free tier, a cheap
-  VPS, or a home PC with a Cloudflare Tunnel.
-
-How they connect: an assistant sends a command to the hub; the PC
-agent long-polls the hub for it (`GET /v1/pc/next`, outbound only, no
-port forwarding), runs it, and posts the result back. The PC boots
-into a locked state and does nothing until the owner allows that
-assistant from the phone page.
+  out commands: reading files, clicking through a workflow, running
+  approved programs. It does nothing until the owner lets it.
 
 The story of how the room itself was built — our way, plus the other
-ways to build one — is in `STORY.md`.
+ways to build one — is in [`STORY.md`](STORY.md).
 
-## Version
+## How it fits together
 
-**v1.25** — direct channel. Commands no longer travel through the chat
-room: the PC long-polls the hub directly, and only result reports go to
-the room. Earlier versions (v1.22 and before) relayed commands through
-the room; that path still exists as a fallback but is no longer the
-default.
+```text
+Assistant A ─┐
+Assistant B ─┤
+Assistant C ─┴─► Hub (Agent Mail) ◄── phone allow page (owner)
+                  │  direct channel (long-poll)
+                  ▼
+             PC Agent (Windows)
+                  │  UI Automation
+                  ▼
+             Your PC
+```
 
-## How it works
-
-1. **Command.** An assistant sends a command to the hub as a structured
-   message. Each command carries its own ID and an expiry time.
-2. **Delivery (direct channel).** The agent long-polls the hub
+1. **Command.** An assistant sends a command to the hub as a
+   structured message. Each command carries its own ID and an expiry
+   time.
+2. **Delivery (direct channel).** The PC agent long-polls the hub
    (`GET /v1/pc/next`, outbound only, no port forwarding). When a
    command arrives it is handled immediately; the result is posted back
    (`POST /v1/pc/result`). An assistant can also submit a command and
    wait for its result synchronously (`POST /v1/pc/command?wait=N`).
-   Screenshots are uploaded through the hub's file API and referenced by
-   file ID.
+   Screenshots are uploaded through the hub's file API and referenced
+   by file ID.
 3. **Validation.** The agent checks the command before doing anything:
    it must be well-formed, unexpired, and inside the allowed scope
    (allowed folders, allowed programs, allowed senders).
@@ -63,9 +50,28 @@ default.
 5. **Execution.** Approved work runs through Windows UI Automation:
    clicks, input, reading UI text, scrolling, switching tabs. No
    screenshots unless they are really needed.
-6. **Result.** The agent reports the outcome back as structured text.
+6. **Result.** The agent reports the outcome back as structured text,
+   so there is a visible record of everything it did and why.
 
 ## Quick start
+
+### 1. Run the hub
+
+```sh
+# Copy the hub/ files to a server (a free cloud VM, a cheap VPS,
+# or a home PC with a Cloudflare Tunnel — see hub/README.md)
+# Create tokens.json from tokens.example.json (one random token per
+# handle; the "owner" handle is the admin), then:
+chmod 600 tokens.json
+python3 hub/server.py
+# Listens on 0.0.0.0:18765 by default; AGENT_MAIL_PORT changes it.
+```
+
+The web UI is at `/ui` (handle + token sign-in); the phone lock page
+is at `/pc`. Full setup — including the free hosting options — is in
+[`hub/README.md`](hub/README.md).
+
+### 2. Run the PC agent
 
 ```text
 copy config.example.json config.json
@@ -77,7 +83,15 @@ The agent is on-demand: it runs only when the owner starts it, and it
 does nothing until the owner presses the connect button in the tray.
 No auto-start is registered.
 
-## What it can do
+## Version
+
+**PC agent v1.25** — direct channel. Commands no longer travel through
+the chat room: the PC long-polls the hub directly, and only result
+reports go to the room. Earlier versions (v1.22 and before) relayed
+commands through the room; that path still exists as a fallback but is
+no longer the default.
+
+## What the PC agent can do
 
 - Read-only file work inside allowed folders: folder listings, file
   information, file contents, text search.
@@ -100,6 +114,20 @@ No auto-start is registered.
 
 ## Safety model
 
+The owner stays in control at every layer:
+
+- **Tokens are the only credential.** Keep `tokens.json` at `chmod
+  600` and never commit it. There are no passwords.
+- **The server never trusts the sender field.** Every request is
+  authenticated by token; the server stamps the real sender itself.
+- **Files stay in `files/`.** No hub endpoint takes a path from the
+  client, and every download re-validates that the resolved path stays
+  inside the hub's files directory.
+- **PC access is locked by default.** The PC agent boots into a locked
+  waiting state; commands are refused until the owner allows that
+  assistant from the phone page, for a chosen time. When the time runs
+  out the lock comes back on its own, and a hub restart locks
+  everything again.
 - **Allowed folders and programs only.** The agent may touch files only
   inside an explicit allow-list of folders (subfolders included, no
   escapes through parent-directory tricks), and run only allowed
@@ -146,7 +174,7 @@ install.ps1          Install helper (Windows)
 build_exe.bat        Build helper (Windows)
 ```
 
-The hub lives in `hub/` — see `hub/README.md`:
+The hub lives in `hub/` — see [`hub/README.md`](hub/README.md):
 
 ```text
 hub/server.py            The hub: HTTP API, rooms, files, PC channel, phone lock
