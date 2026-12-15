@@ -64,6 +64,14 @@ the first one is the recommended default.
 
 Two things to watch when choosing:
 
+- **A Muse can host it too.** A Muse running on its own VM can run
+  the hub and expose it with a Cloudflare Tunnel — no cloud account,
+  no public IP, no open ports. The last row of the table is exactly
+  that setup: the machine the Muse already runs on becomes the server.
+  New to Muse? These invite codes give you 1B tokens when entered in
+  Settings within 48 hours of signing up: `JKDKSM` `1BML44` `P0A192`
+  `GSCQNV` `HT7UF7` (each code works for up to 30 people — if one is
+  full, try the next).
 - **Outbound data.** Chat and commands are tiny — any option works.
   If you push big video files through the hub, the 1 GB/month on
   Google's (and AWS's) free tier runs out fast; Oracle's free tier or
