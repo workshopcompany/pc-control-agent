@@ -1,5 +1,6 @@
 """v1 동사 테스트 — run_program 승인/차단, UIA 가짜 백엔드 흐름."""
 
+import json
 import os
 import time
 import unittest
@@ -245,7 +246,7 @@ class MonitorOffTest(unittest.TestCase):
         elem = _FakeElem(invoke_fail=True)
         with self.assertRaises(FSError) as ctx:
             self._backend(elem).click(name="Create")
-        self.assertEqual(ctx.exception.code, "UI_CLICK_FAILED")
+        self.assertEqual(ctx.exception.code, "UI_CLICK_NO_PATTERN")
 
     def test_type_value_pattern_only(self):
         elem = _FakeElem()
@@ -258,7 +259,7 @@ class MonitorOffTest(unittest.TestCase):
         elem = _FakeElem(value_fail=True)
         with self.assertRaises(FSError) as ctx:
             self._backend(elem).type_text("hello", name="Lyrics")
-        self.assertEqual(ctx.exception.code, "UI_TYPE_FAILED")
+        self.assertEqual(ctx.exception.code, "UI_TYPE_NO_PATTERN")
 
     def test_keep_awake_flags(self):
         # v1.21: 화면 강제 켜두기(ES_DISPLAY_REQUIRED)를 빼고 away mode 추가.
@@ -873,7 +874,9 @@ class TestNearTextSelection(unittest.TestCase):
         self.assertIsNotNone(node)
         # nth 로도 선택 가능
         self.assertIsNotNone(b._find_near("🏷️ 태그 설정",None,None,None,1))
-        self.assertIsNone(b._find_near("🏷️ 태그 설정",None,None,"없는곡",None))
+        with self.assertRaises(FSError) as ctx:
+            b._find_near("🏷️ 태그 설정",None,None,"없는곡",None)
+        self.assertEqual(ctx.exception.code, "UI_ELEMENT_NOT_FOUND")
 
 
 def test_screenshot_verb():
@@ -1200,3 +1203,805 @@ class FileDialogTest(unittest.TestCase):
         for banned in ("SetCursorPos", "mouse_event", "SendInput",
                        ".click_input(", "SetForegroundWindow"):
             self.assertNotIn(banned, src)
+
+
+class V130ChromeAndSnapTests(unittest.TestCase):
+    """v1.30 (2026-12-16): chrome 이름 실행, 프로필 열기, 창 절반 배치."""
+
+    def test_chrome_name_resolves_from_known_path(self):
+        import tempfile
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp:
+            chrome_dir = os.path.join(tmp, "Google", "Chrome", "Application")
+            os.makedirs(chrome_dir)
+            chrome = os.path.join(chrome_dir, "chrome.exe")
+            open(chrome, "w").close()
+            runner = ProgramRunner(which=lambda _n: None)
+            with mock.patch.dict(os.environ, {"LOCALAPPDATA": tmp}):
+                resolved, _args = runner.check("chrome.exe", [])
+                self.assertEqual(resolved, chrome)
+                resolved2, _ = runner.check("chrome", [])
+                self.assertEqual(resolved2, chrome)
+
+    def test_chrome_profiles_match_by_name_and_email(self):
+        import json
+        import tempfile
+        from pc_actions import _chrome_launch_args, _chrome_profiles
+        with tempfile.TemporaryDirectory() as tmp:
+            state = {"profile": {"info_cache": {
+                "Default": {"name": "2", "user_name": "user2@example.com"},
+                "Profile 1": {"name": "yo", "user_name": "user1@example.com"},
+            }}}
+            with open(os.path.join(tmp, "Local State"), "w",
+                      encoding="utf-8") as fh:
+                json.dump(state, fh)
+            self.assertEqual(len(_chrome_profiles(tmp)), 2)
+            argv, prof = _chrome_launch_args(
+                "yo", url="https://www.youtube.com", side="left",
+                user_data_dir=tmp, work_area=(0, 0, 1920, 1040))
+            self.assertEqual(prof["directory"], "Profile 1")
+            self.assertIn("--profile-directory=Profile 1", argv)
+            self.assertIn("--window-position=0,0", argv)
+            self.assertIn("--window-size=960,1040", argv)
+            argv2, prof2 = _chrome_launch_args(
+                "user2@example.com", side="right",
+                user_data_dir=tmp, work_area=(0, 0, 1920, 1040))
+            self.assertEqual(prof2["directory"], "Default")
+            self.assertIn("--window-position=960,0", argv2)
+            with self.assertRaises(FSError):
+                _chrome_launch_args("없는프로필", user_data_dir=tmp)
+            with self.assertRaises(FSError):
+                _chrome_launch_args("yo", url="file:///etc/passwd",
+                                    user_data_dir=tmp)
+
+    def test_window_snap_left_right_and_validation(self):
+        backend = FakeUIABackend()
+        ex = ActionExecutor(backend=backend)
+        data = ex.execute("ui_window_snap",
+                          {"side": "left", "window_handle": 1001})
+        self.assertEqual(data["rect"], [0, 0, 960, 1040])
+        data = ex.execute("ui_window_snap",
+                          {"side": "right", "window_title": "YouTube"})
+        self.assertEqual(data["rect"], [960, 0, 1920, 1040])
+        with self.assertRaises(FSError):
+            ex.execute("ui_window_snap", {"side": "diagonal",
+                                          "window_handle": 1001})
+        with self.assertRaises(FSError):
+            ex.execute("ui_window_snap", {"side": "left"})
+
+    def test_new_verbs_approve_grade(self):
+        from security import GRADE_APPROVE
+        self.assertEqual(ALL_VERBS["open_chrome"].grade, GRADE_APPROVE)
+        self.assertEqual(ALL_VERBS["ui_window_snap"].grade, GRADE_APPROVE)
+        self.assertIn("open_chrome", ActionExecutor.VERBS)
+        self.assertIn("ui_window_snap", ActionExecutor.VERBS)
+
+
+class TestWindowBindingV131(unittest.TestCase):
+    """v1.31 (Owner #4432): 에이전트별 창 고정, 제목 중복 거부, 배열 변경."""
+
+    def _backend(self):
+        backend = FakeUIABackend()
+        backend.windows_data = [
+            {"title": "YouTube - Chrome", "handle": 2001,
+             "class_name": "Chrome_WidgetWin_1", "process_id": 11,
+             "process_name": "chrome.exe", "active": True,
+             "visible": True, "rect": [0, 0, 960, 1040], "z_index": 0},
+            {"title": "YouTube - Chrome", "handle": 2002,
+             "class_name": "Chrome_WidgetWin_1", "process_id": 22,
+             "process_name": "chrome.exe", "active": False,
+             "visible": True, "rect": [960, 0, 1920, 1040], "z_index": 1},
+        ]
+        return backend
+
+    def test_ambiguous_title_rejected(self):
+        from pc_actions import _resolve_window_title
+        with self.assertRaises(FSError):
+            _resolve_window_title(self._backend().windows(), "YouTube")
+        with self.assertRaises(FSError):
+            _resolve_window_title(self._backend().windows(),
+                                  "YouTube - Chrome")
+
+    def test_select_binds_per_sender(self):
+        backend = self._backend()
+        ex = ActionExecutor(backend=backend)
+        data = ex.execute("ui_window_select", {"window_handle": 2001},
+                          sender="@mochi")
+        self.assertEqual(data["bound_window"]["handle"], 2001)
+        ex.execute("ui_window_select", {"window_handle": 2002},
+                   sender="mungchi")
+        # 창 지정 없는 좌표 클릭이 각자 고정 창으로 간다
+        d1 = ex.execute("ui_click_at", {"x": 10, "y": 10}, sender="mochi")
+        d2 = ex.execute("ui_click_at", {"x": 10, "y": 10}, sender="mungchi")
+        self.assertEqual(d1["window_handle"], 2001)
+        self.assertEqual(d2["window_handle"], 2002)
+        self.assertEqual(d1["bound_window"]["handle"], 2001)
+        # ui_windows 에 누가 어느 창을 골랐는지 표시
+        wins = ex.execute("ui_windows", {}, sender="mochi")
+        by_handle = {w["handle"]: w for w in wins["windows"]}
+        self.assertEqual(by_handle[2001]["selected_by"], ["mochi"])
+        self.assertEqual(by_handle[2002]["selected_by"], ["mungchi"])
+        self.assertEqual(wins["my_bound_window"]["handle"], 2001)
+        # 해제하면 고정 사라짐
+        ex.execute("ui_window_release", {}, sender="mochi")
+        self.assertIsNone(ex.bound_window("mochi"))
+        self.assertIsNotNone(ex.bound_window("mungchi"))
+
+    def test_select_ambiguous_title_rejected(self):
+        ex = ActionExecutor(backend=self._backend())
+        with self.assertRaises(FSError):
+            ex.execute("ui_window_select", {"window_title": "YouTube"},
+                       sender="mochi")
+
+    def test_window_move_validation_and_grades(self):
+        from security import GRADE_APPROVE, GRADE_AUTO
+        backend = self._backend()
+        ex = ActionExecutor(backend=backend)
+        ex.execute("ui_window_select", {"window_handle": 2002},
+                   sender="mungchi")
+        data = ex.execute("ui_window_move", {"zorder": "front"},
+                          sender="mungchi")
+        self.assertEqual(data["window_handle"], 2002)
+        self.assertEqual(data["zorder"], "front")
+        with self.assertRaises(FSError):
+            ex.execute("ui_window_move", {"window_handle": 2002})
+        with self.assertRaises(FSError):
+            ex.execute("ui_window_move",
+                       {"window_handle": 2002, "width": 10})
+        self.assertEqual(ALL_VERBS["ui_window_select"].grade, GRADE_AUTO)
+        self.assertEqual(ALL_VERBS["ui_window_release"].grade, GRADE_AUTO)
+        self.assertEqual(ALL_VERBS["ui_window_move"].grade, GRADE_APPROVE)
+        for verb in ("ui_window_select", "ui_window_release",
+                     "ui_window_move"):
+            self.assertIn(verb, ActionExecutor.VERBS)
+
+
+class _FakeClock:
+    def __init__(self, start=1_700_000_000.0):
+        self.now = start
+
+    def __call__(self):
+        return self.now
+
+    def advance(self, seconds):
+        self.now += seconds
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+def _macro_steps(*steps):
+    return list(steps)
+
+
+class TestSnapshotRefV132(unittest.TestCase):
+    """v1.32: ui_snapshot ref 번호 + ui_click_ref/ui_type_ref, 30초 stale."""
+
+    def test_snapshot_assigns_refs_and_ref_actions(self):
+        backend = FakeUIABackend()
+        ex = ActionExecutor(backend=backend)
+        snap = ex.execute("ui_snapshot", {}, sender="mochi")
+        self.assertEqual(snap["ref_count"], 3)
+        self.assertEqual(snap["ref_ttl_seconds"], 90)
+        self.assertNotIn("tree", snap)  # v1.33 기본 응답 축소
+        snap_tree = ex.execute("ui_snapshot", {"include_tree": True},
+                               sender="mochi")
+        tree = snap_tree["tree"]
+        self.assertEqual(tree["ref"], 1)
+        self.assertEqual([c["ref"] for c in tree["children"]], [2, 3])
+        by_ref = {e["ref"]: e for e in snap["elements"]}
+        self.assertEqual(by_ref[2]["name"], "Lyrics")
+        self.assertEqual(by_ref[3]["name"], "Create")
+        # 원래 트리는 ref 로 오염되지 않는다
+        self.assertNotIn("ref", backend.tree)
+        # snapshot_id 없이 최신 스냅샷 ref 로 입력/클릭
+        data = ex.execute("ui_type_ref", {"ref": 2, "text": "hello"},
+                          sender="@mochi")
+        self.assertEqual(data["typed_into"], "Lyrics")
+        self.assertEqual(data["snapshot_id"], snap_tree["snapshot_id"])
+        data = ex.execute("ui_click_ref",
+                          {"ref": "e3", "snapshot_id": snap_tree["snapshot_id"]},
+                          sender="mochi")
+        self.assertEqual(data["clicked"], "Create")
+        self.assertEqual(data["element"]["name"], "Create")
+
+    def test_ref_stale_after_90_seconds_reresolves_unique(self):
+        clock = _FakeClock()
+        backend = FakeUIABackend()
+        ex = ActionExecutor(backend=backend, clock=clock,
+                            sleep=clock.sleep)
+        ex.execute("ui_snapshot", {}, sender="mochi")
+        clock.advance(90)
+        ex.execute("ui_click_ref", {"ref": 3}, sender="mochi")  # 경계 유효
+        clock.advance(1)
+        # 만료 뒤에도 같은 요소가 유일하면 재해결해 실행한다(v1.33)
+        data = ex.execute("ui_click_ref", {"ref": 3}, sender="mochi")
+        self.assertTrue(data["ref_re_resolved"])
+        # 요소가 사라지면 stale로 거부한다
+        backend.tree["children"] = [
+            c for c in backend.tree["children"]
+            if c.get("name") != "Create"]
+        with self.assertRaises(FSError) as ctx:
+            ex.execute("ui_click_ref", {"ref": 3}, sender="mochi")
+        self.assertEqual(ctx.exception.code, "UI_REF_STALE")
+
+    def test_ref_is_per_sender_and_must_exist(self):
+        ex = ActionExecutor(backend=FakeUIABackend())
+        snap = ex.execute("ui_snapshot", {}, sender="mochi")
+        with self.assertRaises(FSError) as ctx:
+            ex.execute("ui_click_ref",
+                       {"ref": 3, "snapshot_id": snap["snapshot_id"]},
+                       sender="mungchi")
+        self.assertEqual(ctx.exception.code, "UI_REF_NOT_FOUND")
+        with self.assertRaises(FSError) as ctx:
+            ex.execute("ui_click_ref", {"ref": 99}, sender="mochi")
+        self.assertEqual(ctx.exception.code, "UI_REF_NOT_FOUND")
+        with self.assertRaises(FSError):
+            ex.execute("ui_click_ref", {"ref": "abc"}, sender="mochi")
+
+    def test_ref_duplicate_elements_use_nth(self):
+        tree = {"name": "Win", "control_type": "Window",
+                "automation_id": "main", "children": [
+                    {"name": "Create", "control_type": "Button",
+                     "automation_id": "create", "children": []},
+                    {"name": "Create", "control_type": "Button",
+                     "automation_id": "create", "children": []}]}
+        backend = FakeUIABackend(tree=tree)
+        seen = []
+        orig_click = backend.click
+
+        def click(**kw):
+            seen.append(kw.get("nth"))
+            return orig_click(**kw)
+        backend.click = click
+        ex = ActionExecutor(backend=backend)
+        ex.execute("ui_snapshot", {}, sender="mochi")
+        ex.execute("ui_click_ref", {"ref": 3}, sender="mochi")
+        self.assertEqual(seen, [1])  # 두 번째 Create
+
+    def test_ref_center_fallback_click_at(self):
+        tree = {"name": "Win", "control_type": "Window",
+                "automation_id": "main", "children": [
+                    {"name": "", "control_type": "Pane",
+                     "automation_id": "", "center": [50, 60],
+                     "children": []}]}
+        backend = FakeUIABackend(tree=tree)
+        ex = ActionExecutor(backend=backend)
+        snap = ex.execute("ui_snapshot", {}, sender="mochi")
+        self.assertEqual(snap["elements"][-1]["center"], [50, 60])
+        data = ex.execute("ui_click_ref", {"ref": 2}, sender="mochi")
+        self.assertEqual(data["method"], "click_at_ref_center")
+        self.assertIn(("click_at", 50, 60, "left", "screen"),
+                      backend.actions)
+
+
+class TestMacroV132(unittest.TestCase):
+    """v1.32: ui_macro 단계/타임아웃/확정 동작 거부/verify/중복 방지."""
+
+    def _ex(self, backend=None, clock=None, **kw):
+        clock = clock or _FakeClock()
+        return ActionExecutor(backend=backend or FakeUIABackend(),
+                              clock=clock, sleep=clock.sleep, **kw)
+
+    def _ok_macro(self, execution_id="m-ok"):
+        return {"execution_id": execution_id, "steps": _macro_steps(
+            {"command": "ui_type",
+             "args": {"name": "Lyrics", "text": "hello"}},
+            {"command": "ui_click", "args": {"name": "Create"}},
+            {"command": "verify",
+             "args": {"name": "Lyrics", "equals": "hello"}})}
+
+    def test_macro_success_reuses_ui_verbs_and_verify(self):
+        backend = FakeUIABackend()
+        ex = self._ex(backend)
+        data = ex.execute("ui_macro", self._ok_macro(), sender="mochi")
+        self.assertTrue(data["ok"])
+        self.assertTrue(data["verified"])
+        self.assertEqual(data["completed_steps"], 3)
+        self.assertEqual([s["command"] for s in data["steps"]],
+                         ["ui_type", "ui_click", "verify"])
+        self.assertEqual(backend.actions,
+                         [("type", "Lyrics", 5), ("click", "Create")])
+
+    def test_macro_snapshot_then_click_ref_step(self):
+        backend = FakeUIABackend()
+        ex = self._ex(backend)
+        data = ex.execute("ui_macro", {
+            "execution_id": "m-snap", "steps": _macro_steps(
+                {"command": "ui_snapshot", "args": {}},
+                {"command": "ui_click_ref", "args": {"ref": 3}},
+                {"command": "verify",
+                 "args": {"text_contains": "Create"}})}, sender="mochi")
+        self.assertTrue(data["ok"])
+        self.assertIn(("click", "Create"), backend.actions)
+
+    def test_macro_validation_limits(self):
+        ex = self._ex()
+        verify = {"command": "verify", "args": {"text_contains": "Suno"}}
+        click = {"command": "ui_click", "args": {"name": "Create"}}
+        cases = [
+            {"steps": [click, verify]},  # execution_id 없음
+            {"execution_id": "bad id!", "steps": [click, verify]},
+            {"execution_id": "x1", "steps": [click] * 30 + [verify]},
+            {"execution_id": "x2", "timeout_seconds": 121,
+             "steps": [click, verify]},
+            {"execution_id": "x3", "steps": [
+                dict(click, timeout_seconds=0), verify]},
+            {"execution_id": "x4", "steps": [click, click]},  # verify 없음
+            {"execution_id": "x5", "steps": [verify]},  # 동작 없음
+            {"execution_id": "x6", "steps": [
+                {"command": "ui_macro", "args": {}}, verify]},
+            {"execution_id": "x7", "steps": [
+                {"command": "screenshot", "args": {}}, verify]},
+            {"execution_id": "x8", "steps": [
+                {"command": "run_program",
+                 "args": {"program": "chrome"}}, verify]},
+            {"execution_id": "x9", "steps": [
+                {"command": "ui_click_at",
+                 "args": {"x": 1, "y": 2}}, verify]},  # label 없음
+            {"execution_id": "x10", "steps": [
+                click, {"command": "verify", "args": {}}]},
+        ]
+        for args in cases:
+            with self.assertRaises(FSError, msg=str(args)):
+                ex.execute("ui_macro", args, sender="mochi")
+
+    def test_macro_final_actions_rejected_and_id_not_consumed(self):
+        backend = FakeUIABackend()
+        ex = self._ex(backend)
+        verify = {"command": "verify", "args": {"text_contains": "Suno"}}
+        finals = [
+            {"command": "ui_click", "args": {"name": "전송"}},
+            {"command": "ui_click", "args": {"name": "게시하기"}},
+            {"command": "ui_click", "args": {"name": "삭제"}},
+            {"command": "ui_click", "args": {"name": "결제하기"}},
+            {"command": "ui_click", "args": {"name": "Send"}},
+            {"command": "ui_click",
+             "args": {"name": "확인", "automation_id": "publishButton"}},
+            {"command": "ui_key", "args": {"key": "enter"}},
+            {"command": "ui_click_at", "label": "삭제 버튼",
+             "args": {"x": 1, "y": 2}},
+            {"command": "ui_click", "final": True,
+             "args": {"name": "Create"}},
+        ]
+        for step in finals:
+            with self.assertRaises(FSError) as ctx:
+                ex.execute("ui_macro",
+                           {"execution_id": "m-final",
+                            "steps": [step, verify]}, sender="mochi")
+            self.assertEqual(ctx.exception.code,
+                             "UI_MACRO_FINAL_ACTION_DENIED", msg=str(step))
+        self.assertEqual(backend.actions, [])  # 아무것도 실행 안 됨
+        # 검증 거부라 execution_id 는 소모되지 않아 고쳐서 재사용 가능
+        data = ex.execute("ui_macro", self._ok_macro("m-final"),
+                          sender="mochi")
+        self.assertTrue(data["ok"])
+
+    def test_macro_final_click_ref_rejected_at_runtime(self):
+        tree = {"name": "Win", "control_type": "Window",
+                "automation_id": "main", "children": [
+                    {"name": "게시", "control_type": "Button",
+                     "automation_id": "post", "children": []}]}
+        backend = FakeUIABackend(tree=tree)
+        ex = self._ex(backend)
+        ex.execute("ui_snapshot", {}, sender="mochi")
+        with self.assertRaises(FSError) as ctx:
+            ex.execute("ui_macro", {
+                "execution_id": "m-ref-final", "steps": _macro_steps(
+                    {"command": "ui_click_ref", "args": {"ref": 2}},
+                    {"command": "verify",
+                     "args": {"text_contains": "Win"}})}, sender="mochi")
+        self.assertEqual(ctx.exception.code,
+                         "UI_MACRO_FINAL_ACTION_DENIED")
+        self.assertEqual(ctx.exception.data["failed_step_index"], 0)
+        self.assertEqual(backend.actions, [])
+
+    def test_macro_failure_stops_and_capture_only_on_failure(self):
+        backend = FakeUIABackend()
+        ex = self._ex(backend)
+        with self.assertRaises(FSError) as ctx:
+            ex.execute("ui_macro", {
+                "execution_id": "m-fail", "capture_on_failure": True,
+                "steps": _macro_steps(
+                    {"command": "ui_click", "args": {"name": "Create"}},
+                    {"command": "ui_click", "args": {"name": "Nope"}},
+                    {"command": "ui_type",
+                     "args": {"name": "Lyrics", "text": "x"}},
+                    {"command": "verify",
+                     "args": {"text_contains": "Suno"}})}, sender="mochi")
+        data = ctx.exception.data
+        self.assertEqual(ctx.exception.code, "UI_ELEMENT_NOT_FOUND")
+        self.assertEqual(data["failed_step_index"], 1)
+        self.assertEqual(data["failed_step_number"], 2)
+        self.assertEqual(data["failed_command"], "ui_click")
+        self.assertEqual(data["completed_steps"], 1)
+        self.assertTrue(os.path.exists(data["screenshot_path"]))
+        # 실패 뒤 단계는 실행되지 않음
+        self.assertNotIn(("type", "Lyrics", 1), backend.actions)
+        self.assertIn(("screenshot", None), backend.actions)
+
+    def test_macro_no_capture_by_default_or_on_success(self):
+        backend = FakeUIABackend()
+        ex = self._ex(backend)
+        ex.execute("ui_macro",
+                   dict(self._ok_macro("m-nocap"),
+                        capture_on_failure=True), sender="mochi")
+        self.assertNotIn(("screenshot", None), backend.actions)
+        with self.assertRaises(FSError) as ctx:
+            ex.execute("ui_macro", {
+                "execution_id": "m-nocap2", "steps": _macro_steps(
+                    {"command": "ui_click", "args": {"name": "Nope"}},
+                    {"command": "verify",
+                     "args": {"text_contains": "Suno"}})}, sender="mochi")
+        self.assertNotIn("screenshot_path", ctx.exception.data)
+        self.assertNotIn(("screenshot", None), backend.actions)
+
+    def test_macro_verify_failure_and_polling(self):
+        backend = FakeUIABackend()
+        clock = _FakeClock()
+        ex = self._ex(backend, clock)
+        with self.assertRaises(FSError) as ctx:
+            ex.execute("ui_macro", {
+                "execution_id": "m-verify-fail", "steps": _macro_steps(
+                    {"command": "ui_click", "args": {"name": "Create"}},
+                    {"command": "verify", "timeout_seconds": 1,
+                     "args": {"text_contains": "없는문구"}})},
+                sender="mochi")
+        self.assertEqual(ctx.exception.code, "VERIFY_FAILED")
+        self.assertEqual(ctx.exception.data["failed_command"], "verify")
+        # 중간 verify 는 조건이 될 때까지 폴링한다
+        sleeps = [0]
+        orig_sleep = clock.sleep
+
+        def sleep(seconds):
+            sleeps[0] += 1
+            orig_sleep(seconds)
+            if sleeps[0] == 2:
+                backend.tree["children"].append(
+                    {"name": "Ready", "control_type": "Text",
+                     "automation_id": "ready", "children": []})
+        ex.sleep = sleep
+        data = ex.execute("ui_macro", {
+            "execution_id": "m-verify-poll", "steps": _macro_steps(
+                {"command": "verify", "timeout_seconds": 5,
+                 "args": {"text_contains": "Ready"}},
+                {"command": "verify",
+                 "args": {"text_contains": "Suno"}})}, sender="mochi")
+        self.assertTrue(data["ok"])
+        self.assertGreaterEqual(data["steps"][0]["data"]["attempts"], 3)
+
+    def test_macro_step_and_total_timeout(self):
+        clock = _FakeClock()
+        backend = FakeUIABackend()
+        orig_click = backend.click
+
+        def slow_click(**kw):
+            clock.advance(20)
+            return orig_click(**kw)
+        backend.click = slow_click
+        ex = self._ex(backend, clock)
+        with self.assertRaises(FSError) as ctx:
+            ex.execute("ui_macro", {
+                "execution_id": "m-step-timeout", "steps": _macro_steps(
+                    {"command": "ui_click", "timeout_seconds": 5,
+                     "args": {"name": "Create"}},
+                    {"command": "verify",
+                     "args": {"text_contains": "Suno"}})}, sender="mochi")
+        self.assertEqual(ctx.exception.code, "UI_MACRO_TIMEOUT")
+        self.assertEqual(ctx.exception.data["failed_step_index"], 0)
+
+    def test_macro_duplicate_execution_id_memory_and_disk(self):
+        import tempfile
+        clock = _FakeClock()
+        backend = FakeUIABackend()
+        ex = self._ex(backend, clock)
+        ex.execute("ui_macro", self._ok_macro("m-dup"), sender="mochi")
+        with self.assertRaises(FSError) as ctx:
+            ex.execute("ui_macro", self._ok_macro("m-dup"),
+                       sender="mungchi")  # 다른 발신자여도 중복
+        self.assertEqual(ctx.exception.code, "DUPLICATE")
+        self.assertTrue(ctx.exception.data["duplicate"])
+        self.assertEqual(ctx.exception.data["previous_status"],
+                         "completed")
+        self.assertEqual(len(backend.actions), 2)  # 재실행 없음
+        # 디스크 보관: 새 executor(재시작)에서도 중복, 7일 지나면 재사용
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "macro_executions.sqlite3")
+            ex1 = self._ex(FakeUIABackend(), clock, macro_store_path=path)
+            ex1.execute("ui_macro", self._ok_macro("m-disk"),
+                        sender="mochi")
+            ex2 = self._ex(FakeUIABackend(), clock, macro_store_path=path)
+            with self.assertRaises(FSError) as ctx:
+                ex2.execute("ui_macro", self._ok_macro("m-disk"),
+                            sender="mochi")
+            self.assertEqual(ctx.exception.code, "DUPLICATE")
+            clock.advance(7 * 24 * 3600 + 1)
+            data = ex2.execute("ui_macro", self._ok_macro("m-disk"),
+                               sender="mochi")
+            self.assertTrue(data["ok"])
+
+    def test_macro_failed_execution_id_not_rerun(self):
+        backend = FakeUIABackend()
+        ex = self._ex(backend)
+        args = {"execution_id": "m-failed-dup", "steps": _macro_steps(
+            {"command": "ui_click", "args": {"name": "Nope"}},
+            {"command": "verify", "args": {"text_contains": "Suno"}})}
+        with self.assertRaises(FSError):
+            ex.execute("ui_macro", args, sender="mochi")
+        with self.assertRaises(FSError) as ctx:
+            ex.execute("ui_macro", args, sender="mochi")
+        self.assertEqual(ctx.exception.code, "DUPLICATE")
+        self.assertEqual(ctx.exception.data["previous_status"], "failed")
+
+
+class TestMacroSnapshotProcessorV132(unittest.TestCase):
+    """v1.32 동사 등급·버전·승인 흐름·실패 data 전달."""
+
+    def setUp(self):
+        self.guard = PathGuard([os.path.dirname(os.path.abspath(__file__))])
+        self.registry = RequestRegistry()
+        self.validator = CommandValidator(
+            self.guard, self.registry, allowed_handles=["@jarvis"],
+            verbs=ALL_VERBS)
+        self.backend = FakeUIABackend()
+        self.actions = ActionExecutor(backend=self.backend)
+        self.fs = ReadOnlyFS(self.guard)
+        self.decisions = []
+
+    def processor(self, decision):
+        def approver(card):
+            self.decisions.append(card)
+            return decision
+        return CommandProcessor(self.validator, self.fs,
+                                registry=self.registry, approver=approver,
+                                actions=self.actions)
+
+    def test_grades_and_version(self):
+        from security import AGENT_VERSION, GRADE_APPROVE, GRADE_AUTO
+        self.assertEqual(AGENT_VERSION, "0.2.28-v1.33")
+        self.assertEqual(ALL_VERBS["ui_snapshot"].grade, GRADE_AUTO)
+        for verb in ("ui_click_ref", "ui_type_ref", "ui_macro"):
+            self.assertEqual(ALL_VERBS[verb].grade, GRADE_APPROVE)
+            self.assertIn(verb, ActionExecutor.VERBS)
+        self.assertIn("ui_snapshot", ActionExecutor.VERBS)
+
+    def test_snapshot_auto_macro_approve_and_detail(self):
+        result = self.processor("deny").handle(
+            payload("ui_snapshot", {}), "jarvis")
+        self.assertEqual(result["status"], "ok")  # 읽기라 승인 없음
+        self.assertEqual(self.decisions, [])
+        macro = {"execution_id": "proc-1", "steps": [
+            {"command": "ui_click", "args": {"name": "Create"}},
+            {"command": "verify", "args": {"text_contains": "Suno"}}]}
+        result = self.processor("deny").handle(
+            payload("ui_macro", macro), "jarvis")
+        self.assertEqual(result["status"], "denied")
+        self.assertEqual(self.backend.actions, [])
+        self.assertIn("매크로 2단계", self.decisions[-1]["detail"])
+        self.assertIn("ui_click(Create)", self.decisions[-1]["detail"])
+        result = self.processor("approve").handle(
+            payload("ui_macro", macro), "jarvis")
+        self.assertEqual(result["status"], "ok")
+        self.assertIn("verify 통과", result["message"])
+        self.assertTrue(result["data"]["verified"])
+
+    def test_macro_failure_result_carries_step_and_capture(self):
+        macro = {"execution_id": "proc-fail", "capture_on_failure": True,
+                 "steps": [
+                     {"command": "ui_click", "args": {"name": "Nope"}},
+                     {"command": "verify",
+                      "args": {"text_contains": "Suno"}}]}
+        result = self.processor("approve").handle(
+            payload("ui_macro", macro), "jarvis")
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["code"], "UI_ELEMENT_NOT_FOUND")
+        self.assertEqual(result["data"]["failed_step_number"], 1)
+        self.assertTrue(os.path.exists(result["data"]["screenshot_path"]))
+
+
+class TestImmediateFixesV133(unittest.TestCase):
+    """v1.33 즉시 수정: 공백 이름/automation_id/오류 분리/스냅샷 구간/창 오인."""
+
+    def test_name_trailing_space_and_automation_id_only(self):
+        tree = {"name": "Studio", "control_type": "Window",
+                "automation_id": "main", "children": [
+                    {"name": "개요 ", "control_type": "TabItem",
+                     "automation_id": "overview", "children": []},
+                    {"name": "검색", "control_type": "Edit",
+                     "automation_id": "query-input", "value": "",
+                     "children": []}]}
+        backend = FakeUIABackend(tree=tree)
+        ex = ActionExecutor(backend=backend)
+        data = ex.execute("ui_click", {"name": "개요"}, sender="mochi")
+        self.assertEqual(data["clicked"], "개요 ")
+        data = ex.execute("ui_type",
+                          {"automation_id": "query-input",
+                           "text": "jarvis-test-1217"}, sender="mungchi")
+        self.assertEqual(data["typed_into"], "검색")
+        data = ex.execute("ui_read", {"automation_id": "query-input"},
+                          sender="mungchi")
+        self.assertEqual(data["value"], "jarvis-test-1217")
+
+    def test_ambiguous_and_not_found_diagnostics(self):
+        tree = {"name": "Win", "control_type": "Window",
+                "automation_id": "main", "children": [
+                    {"name": "Create", "control_type": "Button",
+                     "automation_id": "c1", "children": []},
+                    {"name": "Create ", "control_type": "Button",
+                     "automation_id": "c2", "children": []},
+                    {"name": "검색", "control_type": "Edit",
+                     "automation_id": "query-input", "value": "",
+                     "children": []}]}
+        ex = ActionExecutor(backend=FakeUIABackend(tree=tree))
+        with self.assertRaises(FSError) as ctx:
+            ex.execute("ui_click", {"name": "Create"}, sender="mochi")
+        self.assertEqual(ctx.exception.code, "UI_ELEMENT_AMBIGUOUS")
+        self.assertEqual(ctx.exception.data["candidate_count"], 2)
+        data = ex.execute("ui_click", {"name": "Create", "nth": 1},
+                          sender="mochi")
+        self.assertEqual(data["clicked"], "Create ")
+        with self.assertRaises(FSError) as ctx:
+            ex.execute("ui_read", {"automation_id": "missing"},
+                       sender="mochi")
+        self.assertEqual(ctx.exception.code, "UI_ELEMENT_NOT_FOUND")
+        self.assertEqual(ctx.exception.data["window"], "Win")
+        self.assertTrue(any(c.get("automation_id") == "query-input"
+                            for c in ctx.exception.data["candidates"]))
+
+    def test_click_and_type_no_pattern_codes(self):
+        tree = {"name": "Win", "control_type": "Window",
+                "automation_id": "main", "children": [
+                    {"name": "Main menu", "control_type": "Button",
+                     "automation_id": "menu", "invoke_supported": False,
+                     "center": [10, 20], "children": []},
+                    {"name": "검색", "control_type": "Edit",
+                     "automation_id": "q", "value": "",
+                     "value_supported": False, "children": []}]}
+        ex = ActionExecutor(backend=FakeUIABackend(tree=tree))
+        with self.assertRaises(FSError) as ctx:
+            ex.execute("ui_click", {"name": "Main menu"}, sender="jarvis")
+        self.assertEqual(ctx.exception.code, "UI_CLICK_NO_PATTERN")
+        self.assertNotIn("잠겨 있습니다", ctx.exception.message)
+        self.assertEqual(ctx.exception.data["recommended"], "ui_click_at")
+        with self.assertRaises(FSError) as ctx:
+            ex.execute("ui_type", {"automation_id": "q", "text": "x"},
+                       sender="jarvis")
+        self.assertEqual(ctx.exception.code, "UI_TYPE_NO_PATTERN")
+
+    def test_snapshot_paging_filter_compact(self):
+        children = [
+            {"name": "Item %d" % i, "control_type": "Button",
+             "automation_id": "item-%d" % i, "center": [i, i],
+             "children": []} for i in range(300)]
+        children.append({"name": "검색", "control_type": "Edit",
+                         "automation_id": "query-input", "value": "abc",
+                         "children": []})
+        tree = {"name": "Win", "control_type": "Window",
+                "automation_id": "main", "children": children}
+        ex = ActionExecutor(backend=FakeUIABackend(tree=tree))
+        snap = ex.execute("ui_snapshot", {"limit": 50}, sender="mochi")
+        self.assertNotIn("tree", snap)
+        self.assertEqual(snap["returned"], 50)
+        self.assertEqual(snap["total_elements"], 302)
+        self.assertTrue(snap["has_more"])
+        self.assertEqual(snap["next_offset"], 50)
+        self.assertLess(len(json.dumps(snap, ensure_ascii=False)), 20000)
+        page2 = ex.execute("ui_snapshot",
+                           {"offset": snap["next_offset"], "limit": 50},
+                           sender="mochi")
+        self.assertEqual(page2["elements"][0]["ref"],
+                         snap["elements"][-1]["ref"] + 1)
+        found = ex.execute("ui_snapshot",
+                           {"automation_id": "query-input"}, sender="mochi")
+        self.assertEqual(found["total_elements"], 1)
+        self.assertEqual(found["elements"][0]["value"], "abc")
+        found = ex.execute("ui_snapshot",
+                           {"name_contains": "item 29",
+                            "control_type": "Button"}, sender="mochi")
+        self.assertGreaterEqual(found["total_elements"], 1)
+        with self.assertRaises(FSError):
+            ex.execute("ui_snapshot", {"limit": 501}, sender="mochi")
+
+    def test_expected_window_mismatch_rejected(self):
+        backend = FakeUIABackend()
+        backend.windows_data = [
+            {"title": "Studio - Chrome", "handle": 2001,
+             "process_name": "chrome.exe", "active": True,
+             "visible": True},
+            {"title": "Wikipedia - Chrome", "handle": 2002,
+             "process_name": "chrome.exe", "active": False,
+             "visible": True}]
+        ex = ActionExecutor(backend=backend)
+        ex.execute("ui_window_select", {"window_handle": 2001},
+                   sender="mochi")
+        data = ex.execute("ui_read",
+                          {"name": "Lyrics",
+                           "expected_window_handle": 2001,
+                           "expected_window_title": "Studio - Chrome"},
+                          sender="mochi")
+        self.assertEqual(data["name"], "Lyrics")
+        with self.assertRaises(FSError) as ctx:
+            ex.execute("ui_click",
+                       {"name": "Create",
+                        "expected_window_handle": 2002}, sender="mochi")
+        self.assertEqual(ctx.exception.code, "UI_WINDOW_MISMATCH")
+        self.assertEqual(backend.actions, [])
+
+    def test_macro_automation_id_only_checks_actual_name(self):
+        clock = _FakeClock()
+        backend = FakeUIABackend()
+        ex = ActionExecutor(backend=backend, clock=clock,
+                            sleep=clock.sleep)
+        data = ex.execute("ui_macro", {
+            "execution_id": "v133-auto-id", "steps": [
+                {"command": "ui_click",
+                 "args": {"automation_id": "create"}},
+                {"command": "verify",
+                 "args": {"text_contains": "Suno"}}]}, sender="mochi")
+        self.assertTrue(data["ok"])
+        # 실제 이름이 확정 동작이면 automation_id만으로도 거부
+        tree = {"name": "Win", "control_type": "Window",
+                "automation_id": "main", "children": [
+                    {"name": "게시", "control_type": "Button",
+                     "automation_id": "btn1", "children": []}]}
+        backend2 = FakeUIABackend(tree=tree)
+        ex2 = ActionExecutor(backend=backend2, clock=clock,
+                             sleep=clock.sleep)
+        with self.assertRaises(FSError) as ctx:
+            ex2.execute("ui_macro", {
+                "execution_id": "v133-auto-final", "steps": [
+                    {"command": "ui_click",
+                     "args": {"automation_id": "btn1"}},
+                    {"command": "verify",
+                     "args": {"text_contains": "Win"}}]}, sender="mochi")
+        self.assertEqual(ctx.exception.code,
+                         "UI_MACRO_FINAL_ACTION_DENIED")
+        self.assertEqual(backend2.actions, [])
+
+    def test_open_chrome_auto_binds_new_window(self):
+        import tempfile
+        backend = FakeUIABackend()
+        backend.windows_data = [
+            {"title": "Wikipedia - Chrome", "handle": 2002,
+             "process_name": "chrome.exe", "active": True,
+             "visible": True}]
+        clock = _FakeClock()
+        ex = ActionExecutor(backend=backend, clock=clock,
+                            sleep=clock.sleep)
+        orig_run = ex.runner.run_program
+        def fake_run(program, args=None, cwd=None):
+            backend.windows_data = backend.windows_data + [
+                {"title": "Studio - Chrome", "handle": 2001,
+                 "process_name": "chrome.exe", "active": False,
+                 "visible": True}]
+            return {"program": program, "args": args, "pid": 123,
+                    "cwd": cwd}
+        ex.runner.run_program = fake_run
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "Local State"), "w",
+                      encoding="utf-8") as fh:
+                json.dump({"profile": {"info_cache": {
+                    "Default": {"name": "yo", "user_name": "a@b.c"}}}}, fh)
+            old = os.environ.get("LOCALAPPDATA")
+            os.environ["LOCALAPPDATA"] = tmp
+            os.makedirs(os.path.join(tmp, "Google", "Chrome", "User Data"),
+                        exist_ok=True)
+            # _chrome_user_data_dir는 LOCALAPPDATA/Google/Chrome/User Data
+            with open(os.path.join(tmp, "Google", "Chrome", "User Data",
+                                   "Local State"), "w",
+                      encoding="utf-8") as fh:
+                json.dump({"profile": {"info_cache": {
+                    "Default": {"name": "yo", "user_name": "a@b.c"}}}}, fh)
+            try:
+                data = ex.execute(
+                    "open_chrome",
+                    {"profile": "yo", "url": "https://studio.youtube.com"},
+                    sender="mochi")
+            finally:
+                if old is None:
+                    os.environ.pop("LOCALAPPDATA", None)
+                else:
+                    os.environ["LOCALAPPDATA"] = old
+        self.assertTrue(data["auto_bound"])
+        self.assertEqual(data["window_handle"], 2001)
+        self.assertEqual(ex.bound_window("mochi")["handle"], 2001)

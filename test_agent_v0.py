@@ -193,10 +193,10 @@ class PathGuardTests(WorkspaceCase):
         self.assertEqual(res.code, "BLOCKED_SENSITIVE")
         # 루트 상대 경로 ADS(키링 #404·#405): 앞 백슬래시 하나는 윈도우
         # 표기라 POSIX 절대 경로로 오인해 통과시키면 안 된다
-        self.assertTrue(has_alternate_data_stream(r"\Users\Owner\Documents\AI_Workspace\notes.txt:hidden"))
+        self.assertTrue(has_alternate_data_stream(r"\Users\<you>\Documents\AI_Workspace\notes.txt:hidden"))
         self.assertTrue(has_alternate_data_stream(r"\notes.txt:hidden"))
-        self.assertFalse(has_alternate_data_stream(r"\Users\Owner\Documents\notes.txt"))
-        res = self.guard.resolve(r"\Users\Owner\Documents\AI_Workspace\notes.txt:hidden")
+        self.assertFalse(has_alternate_data_stream(r"\Users\<you>\Documents\notes.txt"))
+        res = self.guard.resolve(r"\Users\<you>\Documents\AI_Workspace\notes.txt:hidden")
         self.assertFalse(res.ok)
         self.assertEqual(res.code, "BLOCKED_SENSITIVE")
         # 드라이브 상대 경로(키링 #405): C:foo·a:b 는 드라이브별 현재
@@ -547,7 +547,9 @@ class ValidatorTests(WorkspaceCase):
     def test_wrong_type(self):
         req = make_request("list_dir", self.root)
         ev = self.validator.evaluate(req, payload_type="chat.message")
-        self.assertEqual(ev.code, "INJECTION_SUSPECTED")
+        # v1.33: 형식 오류는 UNKNOWN_COMMAND로 분리해 올바른 형식을 알린다
+        self.assertEqual(ev.code, "UNKNOWN_COMMAND")
+        self.assertIn("pc.command", ev.message)
 
     def test_missing_fields(self):
         req = CommandRequest.from_payload({"type": "pc.command", "command": "list_dir"},
@@ -1031,6 +1033,20 @@ class ExtractorTests(WorkspaceCase):
         self.assertEqual(accepted, [])
         self.assertEqual(ignored[0]["reason"], "malformed_command")
 
+    def test_wrong_type_and_action_flagged_malformed(self):
+        # v1.33: pc.request + action 형식은 무응답이 아니라 오류 사유 반환
+        ext = CommandExtractor("@pc")
+        body = ("@pc ```json " + json.dumps({
+            "type": "pc.request", "request_id": "bad-1",
+            "action": "ui_windows", "args": {}}) + " ```")
+        env = Envelope("room", 6, "@mungchi", body, room="general")
+        accepted, ignored = ext.extract(env)
+        self.assertEqual(accepted, [])
+        self.assertEqual(ignored[0]["reason"], "malformed_command")
+        self.assertEqual(ignored[0]["request_id"], "bad-1")
+        self.assertIn("pc.command", ignored[0]["detail"])
+        self.assertIn("command 필드", ignored[0]["detail"])
+
     def test_extract_payloads_plain_json(self):
         body = json.dumps({"type": "pc.command", "request_id": "x", "command": "stat",
                            "args": {"path": "/tmp"}})
@@ -1121,6 +1137,21 @@ class PollerTests(WorkspaceCase):
         self.assertEqual(report.ignored[0]["reason"], "ignored_unanchored")
         self.assertEqual(self.fs.calls, [])
 
+    def test_room_malformed_command_replies_error(self):
+        body = ("@pc ```json " + json.dumps({
+            "type": "pc.request", "request_id": "bad-2",
+            "action": "ui_windows", "args": {}}) + " ```")
+        client = FakeClient(rooms={"general": [
+            {"id": 22, "sender": "mungchi", "body": body}]})
+        poller = Poller(client, self.processor, handle="@pc",
+                        rooms=["general"])
+        report = poller.poll_once()
+        self.assertEqual(report.commands, 0)
+        self.assertEqual(self.fs.calls, [])
+        self.assertEqual(len(client.sent_rooms), 1)
+        self.assertIn("UNKNOWN_COMMAND", client.sent_rooms[0][1])
+        self.assertIn("bad-2", client.sent_rooms[0][1])
+
     def test_hub_error_reported_not_raised(self):
         class BrokenClient(FakeClient):
             def inbox_unread(self):
@@ -1167,7 +1198,7 @@ class ResultFormatTests(unittest.TestCase):
 
 class ApprovalUXTests(unittest.TestCase):
     def test_one_line_has_three_parts(self):
-        line = one_line_summary("write_file", r"C:\Users\<you>\Documents\AI_Workspace\docs\notes.txt",
+        line = one_line_summary("write_file", r"C:\Users\<you>\Documents\AI_Workspace\대본\titles_v2.md",
                                 root=r"C:\Users\<you>\Documents\AI_Workspace")
         parts = line.split(" · ")
         self.assertEqual(len(parts), 3)

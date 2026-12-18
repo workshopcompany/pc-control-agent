@@ -20,10 +20,12 @@ from security import PathGuard, scan_injection
 class FSError(Exception):
     """실행 단계 오류. code 는 규격 코드이거나 None(일반 I/O 실패)."""
 
-    def __init__(self, message: str, code: Optional[str] = None):
+    def __init__(self, message: str, code: Optional[str] = None,
+                 data: Optional[dict] = None):
         super().__init__(message)
         self.message = message
         self.code = code
+        self.data = data or {}
 
 
 @dataclass

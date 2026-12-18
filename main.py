@@ -1,6 +1,8 @@
 """PC 제어 에이전트 v0 — 실행 진입점 (온디맨드).
 
-Owner 결정(#212): 상시 실행이 아니라 **쓸 때만 켠다.** 자동 시작 등록은 하지 않는다.
+v1.26 (Owner 2026-12-14): PC를 켜면 시작프로그램으로 자동 실행되어
+**잠금 상태로 접속 대기**한다. Owner가 폰 허브 페이지에서 AI별로 체크해
+허용한 시간 동안만 그 AI의 명령이 실행된다(기본 잠금, 이중 게이트).
 실행하면 트레이 아이콘 + 플로팅 배지가 뜨고, 배지의 `연결 끊기` 한 번으로 즉시 멈춘다.
 
 사용:
@@ -19,6 +21,7 @@ import signal
 import time
 from typing import Any, Optional
 
+from access_gate import AccessGate
 from fs_readonly import FSError, ReadOnlyFS, ReadOnlyLimits
 from direct_client import DirectRunner
 from hub_client import CommandProcessor, HubClient, HubError, Poller
@@ -53,10 +56,12 @@ DEFAULTS: dict[str, Any] = {
     "rooms": ["general"],
     "allow_dm": True,
     "allowed_roots": [],
-    "allowed_handles": ["@jarvis", "@main-muse", "@pickle", "@keyring", "@boo"],
+    "allowed_handles": ["@jarvis", "@main-muse", "@pickle", "@keyring", "@boo", "@mongshil", "@mochi", "@mungchi"],
     "allowed_programs": [],
     "allow_file_write": False,  # 설정 UI "파일 변경 허용" 체크 시에만 True
     "keep_display_on": True,  # 연결 중 절전 방지 (모니터는 꺼도 됨, v1.21)
+    "autostart": True,  # PC 켜면 자동 실행 → 잠금 상태로 접속 대기 (v1.26)
+    "require_phone_unlock": True,  # 폰에서 허용한 AI만 명령 가능 (v1.26)
     "command_ttl_seconds": 120,
     "approval_timeout_pc_seconds": 180,
     "approval_timeout_phone_seconds": 600,
@@ -83,11 +88,30 @@ def _deep_merge(base: dict, override: dict) -> dict:
     return out
 
 
+def merge_config(user_config: dict) -> dict:
+    """DEFAULTS + 사용자 config 병합. 모든 실행 경로가 이 함수를 쓴다.
+
+    allowed_handles 는 합집합: 새 AI 친구가 추가돼도 config.json 에 저장된
+    옛 목록이 기본 목록을 덮어쓰지 못한다 (v1.27 모찌, v1.29 설정 UI 경로 포함).
+    실제 명령 허용은 폰 허브 게이트가 따로 통제하므로 기본 목록 합집합은 안전하다.
+    """
+    config = _deep_merge(DEFAULTS, user_config or {})
+    handles: list[str] = []
+    seen: set[str] = set()
+    for handle in list(DEFAULTS["allowed_handles"]) + list(config.get("allowed_handles") or []):
+        key = str(handle).strip().lower().lstrip("@")
+        if key and key not in seen:
+            seen.add(key)
+            handles.append("@" + key)
+    config["allowed_handles"] = handles
+    return config
+
+
 def load_config(path: str) -> dict:
     """config.json 로드. 토큰은 환경변수 우선, 없으면 config pc_token (Owner 지시로 저장)."""
     with open(path, "r", encoding="utf-8") as fh:
         user_config = json.load(fh)
-    config = _deep_merge(DEFAULTS, user_config)
+    config = merge_config(user_config)
 
     # 예전 키 호환: approval_timeout_seconds 하나만 있으면 PC 승인 타임아웃으로 쓴다.
     if "approval_timeout_seconds" in user_config and "approval_timeout_pc_seconds" not in user_config:
@@ -138,6 +162,9 @@ def build_agent(config: dict, *, ui_enabled: bool = True,
     registry.prune()
     audit.write({"event": "state_store", "path": registry_path,
                  "retention_hours": retention_hours, "error": registry.storage_error})
+    # 어떤 경로로 config 가 와도 기본 허용 목록은 빠지지 않게 마지막으로 합친다 (v1.29).
+    config["allowed_handles"] = merge_config(
+        {"allowed_handles": config.get("allowed_handles") or []})["allowed_handles"]
     validator = CommandValidator(
         guard, registry,
         allowed_handles=config["allowed_handles"],
@@ -156,19 +183,29 @@ def build_agent(config: dict, *, ui_enabled: bool = True,
                  tray_enabled=bool(config["ui"].get("tray", True)),
                  badge_enabled=bool(config["ui"].get("floating_badge", True)))
 
+    # 폰 허용 게이트: 클라이언트(토큰)가 있어야 상태를 읽을 수 있다.
+    # 토큰이 없으면 폴링 자체가 시작되지 않으므로 게이트 없이 둔다.
+    token = os.environ.get(config["token_env"], "") or config.get("pc_token", "")
+    gate = None
+    if token and config.get("require_phone_unlock", True):
+        gate = AccessGate(HubClient(config["hub_url"], token, handle),
+                          audit=lambda e: audit.write(e))
+
     actions = ActionExecutor(
         runner=ProgramRunner(config.get("allowed_programs") or []), audit=audit,
         writer=FileWriter(guard, enabled=bool(config.get("allow_file_write")),
-                          audit=audit))
+                          audit=audit),
+        # ui_macro execution_id 중복 방지 기록 (로컬 7일, 재시작 유지)
+        macro_store_path=os.path.join(state_dir, "macro_executions.sqlite3"))
     processor = CommandProcessor(
         validator, fs, registry=registry, audit=audit, actions=actions,
         approver=ui.approver() if ui_enabled else None,
         approval_timeout_seconds=pc_timeout,
         approval_channel="pc",
+        access_gate=gate,
     )
 
     client: Optional[HubClient] = None
-    token = os.environ.get(config["token_env"], "") or config.get("pc_token", "")
     if token:
         client = HubClient(config["hub_url"], token, handle)
     poller = None
@@ -194,6 +231,7 @@ def build_agent(config: dict, *, ui_enabled: bool = True,
         "client": client,
         "poller": poller,
         "direct": direct,
+        "access_gate": gate,
         "status": status,
         "controller": controller,
         "ui": ui,
@@ -263,7 +301,10 @@ def run_poll_loop(agent: dict, *, interval: float, once: bool = False,
              " (롱폴링)" if channel == "direct"
              else " · %s초 폴링 · 방 %s" % (interval, ",".join(poller.rooms))))
     print("[pc-agent] 허용 폴더: %s" % ", ".join(agent["config"]["allowed_roots"]))
-    print("[pc-agent] 온디맨드 실행입니다. 끄려면 배지의 '연결 끊기' 또는 Ctrl+C.")
+    if agent.get("access_gate") is not None:
+        print("[pc-agent] 기본 잠금 상태입니다. Owner가 폰 허브 페이지에서 "
+              "허용한 AI만 명령할 수 있습니다.")
+    print("[pc-agent] 끄려면 배지의 '연결 끊기' 또는 Ctrl+C.")
 
     # keep_display_on 은 설정 UI 경로뿐 아니라 콘솔 실행(main.py --config)
     # 에서도 적용한다 (키링 #398 참고 사항). SetThreadExecutionState 는

@@ -17,12 +17,18 @@ FakeUIABackend 로 흐름만 검증하고, 실제 UIA 동작은 윈도우 실기
 
 from __future__ import annotations
 
+import copy
 import errno
+import json
 import os
+import re
 import shutil
 import stat as stat_module
 import subprocess
 import sys
+import threading
+import time
+import uuid
 from typing import Any, Callable, Optional
 
 from fs_readonly import FSError
@@ -40,6 +46,72 @@ MAX_TYPE_LEN = 20000
 MAX_WRITE_BYTES = 1048576  # write_file 1회 최대 1MiB (텍스트)
 BACKUP_CHUNK_BYTES = 1048576  # 백업 복사 청크 (원본 전체를 메모리에 올리지 않음)
 MAX_TREE_NODES = 2000
+SNAPSHOT_DEFAULT_LIMIT = 150
+SNAPSHOT_MAX_LIMIT = 500
+SNAPSHOT_NAME_MAX = 300
+SNAPSHOT_VALUE_MAX = 500
+
+
+def _norm_ui_name(value: Any) -> str:
+    """UI 요소 이름 비교용 정규화: 앞뒤 공백만 무시한다(v1.33)."""
+    return str(value or "").strip()
+
+
+def _ui_element_matches(name: Any, automation_id: Any, control_type: Any,
+                        *, want_name=None, want_automation_id=None,
+                        want_control_type=None) -> bool:
+    if want_name is not None and _norm_ui_name(name) != _norm_ui_name(want_name):
+        return False
+    if want_automation_id is not None and str(automation_id or "") != str(want_automation_id):
+        return False
+    if want_control_type is not None and str(control_type or "") != str(want_control_type):
+        return False
+    return want_name is not None or want_automation_id is not None
+
+
+def _candidate_summary(name: Any, automation_id: Any, control_type: Any,
+                       center: Any = None) -> dict:
+    out = {"name": _norm_ui_name(name)[:SNAPSHOT_NAME_MAX],
+           "control_type": str(control_type or "")}
+    if automation_id:
+        out["automation_id"] = str(automation_id)
+    if center:
+        out["center"] = center
+    return {k: v for k, v in out.items() if v not in ("", None)}
+
+
+def _not_found_error(query: dict, window: Any = None,
+                     window_handle: Any = None,
+                     candidates: Optional[list] = None,
+                     same_name_count: int = 0) -> FSError:
+    cand = list(candidates or [])[:20]
+    data = {"query": {k: v for k, v in query.items() if v not in (None, "")},
+            "window": window, "window_handle": window_handle,
+            "candidates": cand, "same_name_count": same_name_count,
+            "hint": "검색칸처럼 레이어 안에 있는 요소는 먼저 여는 버튼을 "
+                    "누른 뒤 ui_snapshot(offset/limit 또는 name_contains/"
+                    "automation_id/control_type 필터)으로 다시 확인하세요."}
+    return FSError(
+        "UI 요소를 찾을 수 없습니다: %s (창=%s handle=%s, 보이는 후보 %d개). "
+        "레이어를 먼저 열어야 하는 요소인지, 이름/automation_id가 맞는지 "
+        "ui_snapshot으로 확인하세요."
+        % (data["query"], window or "?", window_handle or "?", len(cand)),
+        "UI_ELEMENT_NOT_FOUND", data)
+
+
+def _ambiguous_error(query: dict, candidates: list,
+                     window: Any = None, window_handle: Any = None) -> FSError:
+    cand = list(candidates or [])[:20]
+    data = {"query": {k: v for k, v in query.items() if v not in (None, "")},
+            "window": window, "window_handle": window_handle,
+            "candidate_count": len(candidates or []), "candidates": cand,
+            "hint": "nth, near_text, automation_id, control_type 중 하나로 "
+                    "대상을 좁히세요. 임의로 첫 번째를 고르지 않았습니다."}
+    return FSError(
+        "조건에 맞는 UI 요소가 %d개입니다. nth/near_text/automation_id/"
+        "control_type으로 좁혀 주세요: %s"
+        % (len(candidates or []), data["query"]),
+        "UI_ELEMENT_AMBIGUOUS", data)
 
 ALLOWED_KEYS = {
     "enter", "tab", "esc", "space", "backspace", "delete",
@@ -278,6 +350,73 @@ BROWSER_PROGRAMS = {
 }
 
 
+#: 이름만으로 실행할 때 찾을 알려진 설치 위치 (v1.30, 2026-12-16).
+#: chrome.exe 는 PATH 에 없어서 이름만 주면 PROGRAM_NOT_FOUND 였다
+#: (단톡방 #4221). 환경변수 기준 상대 경로라 테스트에서도 검증된다.
+_KNOWN_PROGRAM_PATHS = {
+    "chrome.exe": [
+        ("ProgramFiles", "Google/Chrome/Application/chrome.exe"),
+        ("ProgramFiles(x86)", "Google/Chrome/Application/chrome.exe"),
+        ("LOCALAPPDATA", "Google/Chrome/Application/chrome.exe"),
+    ],
+    "msedge.exe": [
+        ("ProgramFiles(x86)", "Microsoft/Edge/Application/msedge.exe"),
+        ("ProgramFiles", "Microsoft/Edge/Application/msedge.exe"),
+    ],
+    "firefox.exe": [
+        ("ProgramFiles", "Mozilla Firefox/firefox.exe"),
+        ("ProgramFiles(x86)", "Mozilla Firefox/firefox.exe"),
+        ("LOCALAPPDATA", "Mozilla Firefox/firefox.exe"),
+    ],
+    "brave.exe": [
+        ("ProgramFiles", "BraveSoftware/Brave-Browser/Application/brave.exe"),
+        ("LOCALAPPDATA", "BraveSoftware/Brave-Browser/Application/brave.exe"),
+    ],
+    "notepad.exe": [("SystemRoot", "System32/notepad.exe")],
+    "explorer.exe": [("SystemRoot", "explorer.exe")],
+}
+
+
+def _exe_name(name: str) -> str:
+    base = _norm_program(name)
+    return base if base.endswith(".exe") else base + ".exe"
+
+
+def _app_paths_lookup(name: str) -> Optional[str]:
+    """윈도우 App Paths 레지스트리에서 설치 경로를 찾는다 (윈도우 전용)."""
+    if sys.platform != "win32":
+        return None
+    try:
+        import winreg
+    except ImportError:
+        return None
+    exe = _exe_name(name)
+    for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        for prefix in ("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\",
+                       "SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\"
+                       "CurrentVersion\\App Paths\\"):
+            try:
+                with winreg.OpenKey(hive, prefix + exe) as key:
+                    value, _kind = winreg.QueryValueEx(key, None)
+            except OSError:
+                continue
+            path = str(value or "").strip().strip('"')
+            if path and os.path.isfile(path):
+                return path
+    return None
+
+
+def _known_program_path(name: str) -> Optional[str]:
+    for env_name, rel in _KNOWN_PROGRAM_PATHS.get(_exe_name(name), []):
+        base = os.environ.get(env_name)
+        if not base:
+            continue
+        path = os.path.join(base, *rel.split("/"))
+        if os.path.isfile(path):
+            return path
+    return None
+
+
 def _reuse_terms(args: dict) -> tuple[list[str], list[str]]:
     """중복 실행 방지용 (제목 검색어, URL 검색어) 목록.
 
@@ -324,6 +463,198 @@ def _reuse_terms(args: dict) -> tuple[list[str], list[str]]:
     return titles, urls
 
 
+#: 창 절반 배치 (v1.30, 2026-12-16 Owner 지시 — 모찌 왼쪽 yo /
+#: 뭉치 오른쪽 2 프로필 유튜브 분석). Win+방향키를 못 보내서 전용 동사.
+WINDOW_SNAP_SIDES = {"left", "right", "maximize"}
+
+
+def _snap_rect(side: str, work_area) -> tuple:
+    """작업 영역 (left, top, right, bottom) → 배치 사각형 (x, y, w, h)."""
+    left, top, right, bottom = (int(v) for v in work_area)
+    width, height = right - left, bottom - top
+    if side == "left":
+        return (left, top, width // 2, height)
+    if side == "right":
+        return (left + width // 2, top, width - width // 2, height)
+    return (left, top, width, height)  # maximize = 작업 영역 전체
+
+
+#: 창 이동/앞뒤 배열 (v1.31, 2026-12-16 Owner 단톡방 #4432:
+#: 각자 창을 선택해 구분하고, 뒤에 있어도 컨트롤하고, 배열도 바꿀 수 있게)
+WINDOW_ZORDERS = {"front", "back", "unchanged"}
+
+
+def _resolve_window_title(windows: list, window_title) -> Optional[dict]:
+    """제목으로 창 하나를 확정한다. 여럿이면 임의로 고르지 않고 거부.
+
+    v1.31 핵심 수정: 두 크롬 창 제목이 둘 다 "YouTube..." 일 때 부분
+    일치가 맨 앞 창을 잡아 다른 에이전트 창에서 명령이 실행되던 문제
+    (Owner #4432 관찰). 정확 일치가 여럿이거나 부분 일치가 여럿이면
+    후보 handle 목록과 함께 거부한다. 파일 대화상자 제목("열기" 등)은
+    대화상자 클래스가 하나면 그걸 고른다 (기존 동작 유지).
+    없으면 None.
+    """
+    needle = str(window_title or "").strip().lower()
+    if not needle:
+        return None
+    visible = [w for w in windows if w.get("visible") is not False
+               and w.get("handle")]
+    exact = [w for w in visible
+             if str(w.get("title") or "").strip().lower() == needle]
+    hits = exact or [w for w in visible
+                     if needle in str(w.get("title") or "").lower()]
+    if not hits:
+        return None
+    if len(hits) == 1:
+        return hits[0]
+    if needle in FILE_DIALOG_TITLES:
+        dialogs = [w for w in hits
+                   if w.get("class_name") == FILE_DIALOG_CLASS]
+        if len(dialogs) == 1:
+            return dialogs[0]
+    cand = ", ".join("%s(handle %s)" % (w.get("title"), w.get("handle"))
+                     for w in hits[:10])
+    raise FSError(
+        "제목이 맞는 창이 %d개입니다. ui_windows 로 handle 을 확인해 "
+        "window_handle 로 지정하거나 ui_window_select 로 내 창을 "
+        "고정하세요: %s" % (len(hits), cand), "UI_ELEMENT_NOT_FOUND")
+
+
+def _window_move_args(args: dict) -> dict:
+    """ui_window_move 인자 검증·정규화."""
+    out = {"window_title": args.get("window_title"),
+           "window_handle": args.get("window_handle")}
+    if not out["window_title"] and not out["window_handle"]:
+        raise FSError("window_title 또는 window_handle 이 필요합니다 "
+                      "(ui_windows 로 확인).", "UNKNOWN_COMMAND")
+    for key, lo, hi in (("x", -32768, 32767), ("y", -32768, 32767),
+                        ("width", 100, 16384), ("height", 100, 16384)):
+        value = args.get(key)
+        if value is None:
+            out[key] = None
+            continue
+        if isinstance(value, bool) or not isinstance(value, int) \
+                or not lo <= value <= hi:
+            raise FSError("%s 는 %d~%d 정수여야 합니다: %r"
+                          % (key, lo, hi, value), "UNKNOWN_COMMAND")
+        out[key] = value
+    zorder = str(args.get("zorder") or "unchanged").strip().lower()
+    if zorder not in WINDOW_ZORDERS:
+        raise FSError("zorder 는 front/back/unchanged 중 하나여야 "
+                      "합니다: %s" % zorder, "UNKNOWN_COMMAND")
+    out["zorder"] = zorder
+    if all(out[k] is None for k in ("x", "y", "width", "height")) \
+            and zorder == "unchanged":
+        raise FSError("x/y/width/height/zorder 중 하나는 필요합니다.",
+                      "UNKNOWN_COMMAND")
+    return out
+
+
+def _work_area() -> Optional[tuple]:
+    """주 모니터 작업 영역 (윈도우 전용, 실패하면 None)."""
+    if sys.platform != "win32":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+        rect = wintypes.RECT()
+        SPI_GETWORKAREA = 0x0030
+        if ctypes.windll.user32.SystemParametersInfoW(
+                SPI_GETWORKAREA, 0, ctypes.byref(rect), 0):
+            return (rect.left, rect.top, rect.right, rect.bottom)
+    except Exception:
+        pass
+    return None
+
+
+def _chrome_user_data_dir() -> Optional[str]:
+    base = os.environ.get("LOCALAPPDATA")
+    if not base:
+        return None
+    return os.path.join(base, "Google", "Chrome", "User Data")
+
+
+def _chrome_profiles(user_data_dir: Optional[str] = None) -> list:
+    """크롬 프로필 목록 [{directory, name, email}] — Local State 에서 읽는다.
+
+    프로필 선택 화면을 클릭으로 헤매지 않고 이름(yo/2)·이메일로 바로
+    열기 위한 것 (v1.30). 읽기 실패면 빈 목록.
+    """
+    user_data_dir = user_data_dir or _chrome_user_data_dir()
+    if not user_data_dir:
+        return []
+    try:
+        with open(os.path.join(user_data_dir, "Local State"),
+                  encoding="utf-8") as fh:
+            state = json.load(fh)
+    except (OSError, ValueError):
+        return []
+    cache = ((state.get("profile") or {}).get("info_cache") or {})
+    profiles = []
+    for directory, info in cache.items():
+        if not isinstance(info, dict):
+            continue
+        profiles.append({
+            "directory": directory,
+            "name": str(info.get("name") or ""),
+            "email": str(info.get("user_name") or ""),
+        })
+    return profiles
+
+
+def _match_chrome_profile(profiles: list, query: str) -> dict:
+    """프로필 이름/이메일/폴더명으로 하나를 확정한다. 애매하면 거부."""
+    q = str(query or "").strip().lower()
+    if not q:
+        raise FSError("profile 이 필요합니다 (예: yo, 2, 이메일).",
+                      "UNKNOWN_COMMAND")
+    for key in ("directory", "name", "email"):
+        exact = [p for p in profiles if p[key].strip().lower() == q]
+        if len(exact) == 1:
+            return exact[0]
+        if len(exact) > 1:
+            break
+    partial = [p for p in profiles
+               if q in p["name"].lower() or q in p["email"].lower()]
+    if len(partial) == 1:
+        return partial[0]
+    names = ", ".join(p["name"] or p["directory"] for p in profiles) or "없음"
+    raise FSError("크롬 프로필을 확정할 수 없습니다: %s (있는 프로필: %s)"
+                  % (query, names), "UNKNOWN_COMMAND")
+
+
+def _chrome_launch_args(profile: str, url: Optional[str] = None,
+                        side: Optional[str] = None,
+                        user_data_dir: Optional[str] = None,
+                        work_area=None) -> tuple:
+    """open_chrome 실행 인자 (argv, 프로필 정보) 를 만든다."""
+    profiles = _chrome_profiles(user_data_dir)
+    if not profiles:
+        raise FSError("크롬 프로필 목록을 읽을 수 없습니다 "
+                      "(Local State 없음). 크롬이 설치돼 있는지 확인하세요.",
+                      "PROGRAM_NOT_FOUND")
+    matched = _match_chrome_profile(profiles, profile)
+    if url is not None:
+        if not isinstance(url, str) or len(url) > MAX_ARG_LEN \
+                or not url.lower().startswith(("http://", "https://")):
+            raise FSError("url 은 http/https 주소여야 합니다: %r" % (url,),
+                          "UNKNOWN_COMMAND")
+    argv = ["--profile-directory=%s" % matched["directory"], "--new-window"]
+    if side is not None:
+        side = str(side).strip().lower()
+        if side not in WINDOW_SNAP_SIDES:
+            raise FSError("side 는 left/right/maximize 중 하나여야 합니다: %s"
+                          % side, "UNKNOWN_COMMAND")
+        area = work_area if work_area is not None else _work_area()
+        if area:
+            x, y, w, h = _snap_rect(side, area)
+            argv += ["--window-position=%d,%d" % (x, y),
+                     "--window-size=%d,%d" % (w, h)]
+    if url:
+        argv.append(url)
+    return argv, matched
+
+
 class ProgramRunner:
     """run_program — 승인 통과 후에만 호출된다 (등급 검사는 validator 몫)."""
 
@@ -364,7 +695,12 @@ class ProgramRunner:
                 raise FSError("프로그램 파일을 찾을 수 없습니다: %s" % program,
                               "PROGRAM_NOT_FOUND")
         else:
-            found = self._which(program)
+            # PATH → App Paths 레지스트리 → 알려진 설치 위치 순으로 찾는다.
+            # chrome.exe 처럼 PATH 에 없는 프로그램도 이름만으로 실행되게
+            # (v1.30, 단톡방 #4221 실패 원인).
+            found = (self._which(program) or self._which(_exe_name(program))
+                     or _app_paths_lookup(program)
+                     or _known_program_path(program))
             if not found:
                 raise FSError("프로그램을 찾을 수 없습니다: %s" % program,
                               "PROGRAM_NOT_FOUND")
@@ -421,12 +757,17 @@ class FakeUIABackend:
         }
         self.actions: list[tuple] = []
 
+    def _matches(self, node, name=None, automation_id=None,
+                 control_type=None) -> bool:
+        return _ui_element_matches(
+            node.get("name"), node.get("automation_id"),
+            node.get("control_type"), want_name=name,
+            want_automation_id=automation_id,
+            want_control_type=control_type)
+
     def _find(self, node: dict, name=None, automation_id=None,
               control_type=None) -> Optional[dict]:
-        if ((name is None or node.get("name") == name)
-                and (automation_id is None or node.get("automation_id") == automation_id)
-                and (control_type is None or node.get("control_type") == control_type)
-                and (name is not None or automation_id is not None)):
+        if self._matches(node, name, automation_id, control_type):
             return node
         for child in node.get("children", []):
             hit = self._find(child, name, automation_id, control_type)
@@ -434,23 +775,91 @@ class FakeUIABackend:
                 return hit
         return None
 
-    def _find_near(self, name, automation_id, control_type, near_text, nth):
+    def _all_nodes(self):
+        out = []
+        def walk(node):
+            out.append(node)
+            for c in node.get("children", []):
+                walk(c)
+        walk(self.tree)
+        return out
+
+    def _diagnostic_candidates(self):
+        out, seen = [], set()
+        for node in self._all_nodes():
+            if node.get("control_type") not in ("Edit", "Button", "ComboBox"):
+                continue
+            cand = _candidate_summary(node.get("name"),
+                                      node.get("automation_id"),
+                                      node.get("control_type"),
+                                      node.get("center"))
+            key = json.dumps(cand, ensure_ascii=False, sort_keys=True)
+            if key not in seen:
+                seen.add(key); out.append(cand)
+            if len(out) >= 20:
+                break
+        return out
+
+    def _find_near(self, name, automation_id, control_type, near_text, nth,
+                   window_title=None, window_handle=None):
         hits=[]
         def walk(node, ancestors):
-            if ((name is None or node.get("name")==name)
-                and (automation_id is None or node.get("automation_id")==automation_id)
-                and (control_type is None or node.get("control_type")==control_type)
-                and (name is not None or automation_id is not None)):
+            if self._matches(node, name, automation_id, control_type):
                 hits.append((node, ancestors))
             for c in node.get("children",[]):
                 walk(c, ancestors+[node])
         walk(self.tree, [])
+        query = {"name": name, "automation_id": automation_id,
+                 "control_type": control_type, "near_text": near_text,
+                 "nth": nth}
+        win_name = window_title or self.tree.get("name")
+        win_handle = window_handle or 1001
         if near_text:
-            hits=[h for h in hits if any(near_text in str(a.get("name") or "") for a in h[1])
-                  or any(near_text in str(c.get("name") or "") for a in h[1] for c in a.get("children",[]))]
-        if not hits: return None
+            def score(hit):
+                _node, ancestors = hit
+                # 가까운 조상(부모 그룹) 이름이 near_text를 포함하면 최우선.
+                for depth, anc in enumerate(reversed(ancestors)):
+                    if near_text in str(anc.get("name") or ""):
+                        return depth
+                    sib = [str(c.get("name") or "")
+                           for c in anc.get("children", [])]
+                    if any(near_text in t for t in sib):
+                        return 10 + depth
+                return 10**9
+            scored = sorted(((score(h), h) for h in hits),
+                            key=lambda item: item[0])
+            if scored and scored[0][0] < 10**9:
+                if nth is None:
+                    best = scored[0][0]
+                    tied = [h for sc, h in scored if sc == best]
+                    if len(tied) > 1:
+                        raise _ambiguous_error(
+                            query,
+                            [_candidate_summary(
+                                n.get("name"), n.get("automation_id"),
+                                n.get("control_type"), n.get("center"))
+                             for n, _a in tied], win_name, win_handle)
+                    return tied[0][0]
+                hits = [h for _sc, h in scored]
+            else:
+                hits = []
+        if not hits:
+            same = sum(1 for n in self._all_nodes()
+                       if name is not None
+                       and _norm_ui_name(n.get("name")) == _norm_ui_name(name))
+            raise _not_found_error(query, win_name, win_handle,
+                                   self._diagnostic_candidates(), same)
+        if nth is None and len(hits) > 1:
+            raise _ambiguous_error(
+                query,
+                [_candidate_summary(n.get("name"), n.get("automation_id"),
+                                    n.get("control_type"), n.get("center"))
+                 for n, _a in hits], win_name, win_handle)
         idx=nth or 0
-        return hits[idx][0] if idx < len(hits) else None
+        if idx >= len(hits):
+            raise _not_found_error(query, win_name, win_handle,
+                                   self._diagnostic_candidates(), len(hits))
+        return hits[idx][0]
 
     windows_data = None  # 테스트에서 열린 창 목록 주입용
 
@@ -462,23 +871,37 @@ class FakeUIABackend:
                  "process_name": "fake.exe", "active": True}]
 
     def tree_snapshot(self, window_title=None, window_handle=None,
-                      max_nodes=MAX_TREE_NODES) -> dict:
-        return {"window": self.tree.get("name"), "tree": self.tree}
+                      max_nodes=MAX_TREE_NODES, include_rect=False) -> dict:
+        # include_rect 는 실제 백엔드와 인터페이스를 맞추기 위한 인자.
+        # 가짜 트리 노드에 rect/center 가 있으면 그대로 실려 나간다.
+        return {"window": self.tree.get("name"), "tree": self.tree,
+                "window_handle": window_handle or 1001}
 
     def read(self, name=None, automation_id=None, control_type=None,
              window_title=None, window_handle=None, near_text=None, nth=None) -> dict:
-        node = self._find_near(name, automation_id, control_type, near_text, nth)
-        if node is None:
-            raise FSError("UI 요소를 찾을 수 없습니다.", "UI_ELEMENT_NOT_FOUND")
+        node = self._find_near(name, automation_id, control_type, near_text, nth,
+                               window_title, window_handle)
         return {"name": node.get("name"), "control_type": node.get("control_type"),
                 "automation_id": node.get("automation_id"),
                 "value": node.get("value", "")}
 
     def click(self, name=None, automation_id=None, control_type=None,
               window_title=None, window_handle=None, near_text=None, nth=None) -> dict:
-        node = self._find_near(name, automation_id, control_type, near_text, nth)
-        if node is None:
-            raise FSError("UI 요소를 찾을 수 없습니다.", "UI_ELEMENT_NOT_FOUND")
+        node = self._find_near(name, automation_id, control_type, near_text, nth,
+                               window_title, window_handle)
+        if node.get("invoke_supported") is False:
+            raise FSError(
+                "클릭 실패 — 요소(%s)는 찾았지만 Invoke/Expand/Selection "
+                "패턴을 지원하지 않습니다. 화면 잠금으로 단정하지 않습니다. "
+                "ui_snapshot 좌표로 ui_click_at을 쓰거나 다른 요소를 고르세요."
+                % _norm_ui_name(node.get("name")),
+                "UI_CLICK_NO_PATTERN",
+                {"element": _candidate_summary(
+                    node.get("name"), node.get("automation_id"),
+                    node.get("control_type"), node.get("center") or [120, 80]),
+                 "window": window_title or self.tree.get("name"),
+                 "window_handle": window_handle or 1001,
+                 "recommended": "ui_click_at"})
         self.actions.append(("click", node.get("name")))
         return {"clicked": node.get("name"), "center": [120, 80]}
 
@@ -492,6 +915,8 @@ class FakeUIABackend:
         return {"clicked_at": [x, y], "center": screen, "button": button,
                 "relative_to": relative_to, "method": "post_message_click",
                 "window": window_title or self.tree.get("name"),
+                "window_handle": window_handle or 1001,
+                "occluded_by_other_window": False,
                 "sent": True, "verified": False}
 
     def scroll_at(self, x, y, direction="down",
@@ -503,13 +928,45 @@ class FakeUIABackend:
                 "direction": direction, "amount": amount,
                 "relative_to": relative_to, "method": "post_message_wheel",
                 "window": window_title or self.tree.get("name"),
+                "window_handle": window_handle or 1001,
+                "occluded_by_other_window": False,
                 "sent": True, "verified": False}
+
+    # 가짜 작업 영역 (ui_window_snap 테스트용)
+    work_area = (0, 0, 1920, 1040)
+
+    def snap_window(self, side, window_title=None, window_handle=None) -> dict:
+        x, y, w, h = _snap_rect(side, self.work_area)
+        self.actions.append(("snap_window", side, window_title, window_handle))
+        return {"side": side, "window": window_title or self.tree.get("name"),
+                "window_handle": window_handle or 1001,
+                "rect": [x, y, x + w, y + h], "verified": True}
+
+    def move_window(self, window_title=None, window_handle=None, x=None,
+                    y=None, width=None, height=None,
+                    zorder="unchanged") -> dict:
+        self.actions.append(("move_window", window_title, window_handle,
+                             x, y, width, height, zorder))
+        rect = [x or 0, y or 0, (x or 0) + (width or 960),
+                (y or 0) + (height or 1040)]
+        return {"window": window_title or self.tree.get("name"),
+                "window_handle": window_handle or 1001, "rect": rect,
+                "zorder": zorder, "verified": True}
 
     def type_text(self, text, name=None, automation_id=None, control_type=None,
                   window_title=None, window_handle=None, append=False, near_text=None, nth=None) -> dict:
-        node = self._find_near(name, automation_id, control_type, near_text, nth)
-        if node is None:
-            raise FSError("UI 요소를 찾을 수 없습니다.", "UI_ELEMENT_NOT_FOUND")
+        node = self._find_near(name, automation_id, control_type, near_text, nth,
+                               window_title, window_handle)
+        if node.get("value_supported") is False:
+            raise FSError(
+                "입력 실패 — 요소(%s)는 찾았지만 ValuePattern 값 설정을 "
+                "지원하지 않습니다. 화면 잠금으로 단정하지 않습니다."
+                % _norm_ui_name(node.get("name")), "UI_TYPE_NO_PATTERN",
+                {"element": _candidate_summary(
+                    node.get("name"), node.get("automation_id"),
+                    node.get("control_type"), node.get("center") or [120, 80]),
+                 "window": window_title or self.tree.get("name"),
+                 "window_handle": window_handle or 1001})
         node["value"] = (node.get("value", "") + text) if append else text
         self.actions.append(("type", node.get("name"), len(text)))
         return {"typed_into": node.get("name"), "length": len(text),
@@ -523,9 +980,8 @@ class FakeUIABackend:
                name=None, automation_id=None, control_type=None,
                window_title=None, window_handle=None, near_text=None, nth=None) -> dict:
         if name is not None or automation_id is not None:
-            node = self._find(self.tree, name, automation_id, control_type)
-            if node is None:
-                raise FSError("UI 요소를 찾을 수 없습니다.", "UI_ELEMENT_NOT_FOUND")
+            node = self._find_near(name, automation_id, control_type,
+                                   near_text, nth, window_title, window_handle)
             target = node.get("name")
         else:
             target = self.tree.get("name")
@@ -641,6 +1097,9 @@ class PywinautoBackend:
                 user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
                 GW_OWNER = 4
                 owner = user32.GetWindow(hwnd, GW_OWNER)
+                rect = wintypes.RECT()
+                has_rect = bool(user32.GetWindowRect(
+                    hwnd, ctypes.byref(rect)))
                 out.append({
                     "title": buf.value,
                     "handle": int(hwnd),
@@ -649,6 +1108,13 @@ class PywinautoBackend:
                     "visible": bool(user32.IsWindowVisible(hwnd)),
                     "owner_handle": int(owner) if owner else None,
                     "is_dialog": cls.value == FILE_DIALOG_CLASS,
+                    # EnumWindows 순서 = z-order (0 이 맨 앞). 각자 자기
+                    # 창이 앞인지 뒤인지 구분할 수 있게 (v1.31).
+                    "z_index": len(out),
+                    "rect": [rect.left, rect.top, rect.right, rect.bottom]
+                            if has_rect else None,
+                    "foreground": int(hwnd) == int(
+                        user32.GetForegroundWindow() or 0),
                 })
             except Exception:
                 pass
@@ -667,38 +1133,18 @@ class PywinautoBackend:
                               "UI_ELEMENT_NOT_FOUND")
             return win
         if window_title:
-            # 정확 제목 일치(특히 "열기" 대화상자)는 Win32 열거로 먼저
-            # 잡는다 — UIA title_re 검색이 #32770 대화상자를 놓치는
-            # 경우가 있고, exists(timeout=5) 대기 낭비도 막는다.
-            try:
-                needle = str(window_title).strip().lower()
-                exact = [w for w in self._win32_windows()
-                         if w.get("visible")
-                         and str(w.get("title") or "").strip().lower()
-                         == needle]
-                if exact:
-                    exact.sort(key=lambda w: 0 if w.get("is_dialog") else 1)
-                    return self._desktop.window(handle=exact[0]["handle"])
-            except Exception:
-                pass
+            # Win32 열거로 먼저 확정한다 (v1.31): 제목이 맞는 창이
+            # 여럿이면 맨 앞 창을 임의로 잡지 않고 거부한다 — 두 크롬
+            # 창 제목이 둘 다 YouTube 일 때 다른 에이전트 창에서
+            # 명령이 실행되던 원인 (Owner #4432).
+            hit = _resolve_window_title(self._win32_windows(),
+                                        window_title)
+            if hit is not None:
+                return self._desktop.window(handle=int(hit["handle"]))
             win = self._desktop.window(
                 title_re=".*%s.*" % _escape_re(window_title))
             if win.exists(timeout=5):
                 return win
-            # UIA 로 못 찾으면 Win32 열거 부분 일치 폴백
-            try:
-                cand = _pick_file_dialog(self._win32_windows(),
-                                         window_title=window_title)
-                if cand is None:
-                    needle = str(window_title).strip().lower()
-                    hits = [w for w in self._win32_windows()
-                            if w.get("visible") and needle
-                            in str(w.get("title") or "").lower()]
-                    cand = hits[0] if hits else None
-                if cand is not None:
-                    return self._desktop.window(handle=cand["handle"])
-            except Exception:
-                pass
             raise FSError("창을 찾을 수 없습니다: %s" % window_title,
                           "UI_ELEMENT_NOT_FOUND")
         win = self._desktop.window(active_only=True)
@@ -706,6 +1152,137 @@ class PywinautoBackend:
             raise FSError("창을 찾을 수 없습니다: (활성 창)",
                           "UI_ELEMENT_NOT_FOUND")
         return win
+
+    def snap_window(self, side, window_title=None, window_handle=None) -> dict:
+        """창을 모니터 작업 영역 왼쪽/오른쪽 절반(또는 전체)으로 맞춘다.
+
+        Win+방향키를 보낼 수 없어서 만든 전용 동사 (v1.30). 창을 맨
+        앞으로 가져오지 않고(SWP_NOACTIVATE) 실제 커서도 안 움직인다.
+        제목 부분 일치가 여럿이면 임의로 고르지 않고 거부한다 — 왼쪽/오른쪽
+        두 크롬 창 제목이 둘 다 YouTube 일 수 있어서 handle 지정을 권장.
+        """
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+        hwnd = None
+        title = window_title
+        if window_handle:
+            hwnd = int(window_handle)
+            if not user32.IsWindow(hwnd):
+                raise FSError("창을 찾을 수 없습니다: %s" % window_handle,
+                              "UI_ELEMENT_NOT_FOUND")
+        elif window_title:
+            hit = _resolve_window_title(self._win32_windows(),
+                                        window_title)
+            if hit is None:
+                raise FSError("창을 찾을 수 없습니다: %s" % window_title,
+                              "UI_ELEMENT_NOT_FOUND")
+            hwnd = int(hit["handle"])
+            title = hit.get("title")
+        else:
+            raise FSError("window_title 또는 window_handle 이 필요합니다.",
+                          "UNKNOWN_COMMAND")
+
+        class MONITORINFO(ctypes.Structure):
+            _fields_ = [("cbSize", wintypes.DWORD),
+                        ("rcMonitor", wintypes.RECT),
+                        ("rcWork", wintypes.RECT),
+                        ("dwFlags", wintypes.DWORD)]
+
+        MONITOR_DEFAULTTONEAREST = 2
+        monitor = user32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+        info = MONITORINFO()
+        info.cbSize = ctypes.sizeof(MONITORINFO)
+        if monitor and user32.GetMonitorInfoW(monitor, ctypes.byref(info)):
+            work = (info.rcWork.left, info.rcWork.top,
+                    info.rcWork.right, info.rcWork.bottom)
+        else:
+            work = _work_area()
+            if not work:
+                raise FSError("모니터 작업 영역을 읽을 수 없습니다.",
+                              "UI_UNAVAILABLE")
+        x, y, w, h = _snap_rect(side, work)
+        SW_RESTORE = 9
+        if user32.IsIconic(hwnd) or user32.IsZoomed(hwnd):
+            user32.ShowWindow(hwnd, SW_RESTORE)
+        SWP_NOZORDER, SWP_NOACTIVATE = 0x0004, 0x0010
+        if not user32.SetWindowPos(hwnd, None, x, y, w, h,
+                                   SWP_NOZORDER | SWP_NOACTIVATE):
+            raise FSError("창 배치를 바꿀 수 없습니다 (handle %s)." % hwnd,
+                          "UI_CLICK_FAILED")
+        rect = wintypes.RECT()
+        verified = False
+        actual = None
+        if user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            actual = [rect.left, rect.top, rect.right, rect.bottom]
+            verified = all(abs(a - b) <= 2 for a, b in
+                           zip(actual, [x, y, x + w, y + h]))
+        return {"side": side, "window": title, "window_handle": hwnd,
+                "rect": actual or [x, y, x + w, y + h],
+                "verified": verified}
+
+    def move_window(self, window_title=None, window_handle=None, x=None,
+                    y=None, width=None, height=None,
+                    zorder="unchanged") -> dict:
+        """창 위치·크기·앞뒤 순서 변경 (v1.31, Owner #4432).
+
+        포커스를 가져오지 않는다(SWP_NOACTIVATE). zorder=front 는
+        활성화 없이 맨 앞으로, back 은 맨 뒤로 보낸다 — 뒤 창을
+        컨트롤하다가 필요할 때만 배열을 바꾸는 용도.
+        """
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+        title = window_title
+        if window_handle:
+            hwnd = int(window_handle)
+            if not user32.IsWindow(hwnd):
+                raise FSError("창을 찾을 수 없습니다: %s" % window_handle,
+                              "UI_ELEMENT_NOT_FOUND")
+        elif window_title:
+            hit = _resolve_window_title(self._win32_windows(),
+                                        window_title)
+            if hit is None:
+                raise FSError("창을 찾을 수 없습니다: %s" % window_title,
+                              "UI_ELEMENT_NOT_FOUND")
+            hwnd = int(hit["handle"])
+            title = hit.get("title")
+        else:
+            raise FSError("window_title 또는 window_handle 이 필요합니다.",
+                          "UNKNOWN_COMMAND")
+        SWP_NOSIZE, SWP_NOMOVE = 0x0001, 0x0002
+        SWP_NOZORDER, SWP_NOACTIVATE = 0x0004, 0x0010
+        flags = SWP_NOACTIVATE
+        if x is None or y is None:
+            flags |= SWP_NOMOVE
+        if width is None or height is None:
+            flags |= SWP_NOSIZE
+        insert_after = None
+        if zorder == "front":
+            insert_after = 0   # HWND_TOP
+        elif zorder == "back":
+            insert_after = 1   # HWND_BOTTOM
+        else:
+            flags |= SWP_NOZORDER
+        if (flags & (SWP_NOMOVE | SWP_NOSIZE)) != (SWP_NOMOVE | SWP_NOSIZE):
+            SW_RESTORE = 9
+            if user32.IsIconic(hwnd) or user32.IsZoomed(hwnd):
+                user32.ShowWindow(hwnd, SW_RESTORE)
+        user32.SetWindowPos.restype = wintypes.BOOL
+        user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND,
+                                        ctypes.c_int, ctypes.c_int,
+                                        ctypes.c_int, ctypes.c_int,
+                                        wintypes.UINT]
+        if not user32.SetWindowPos(hwnd, insert_after, x or 0, y or 0,
+                                   width or 0, height or 0, flags):
+            raise FSError("창 배열을 바꿀 수 없습니다 (handle %s)." % hwnd,
+                          "UI_CLICK_FAILED")
+        rect = wintypes.RECT()
+        actual = None
+        if user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            actual = [rect.left, rect.top, rect.right, rect.bottom]
+        return {"window": title, "window_handle": hwnd, "rect": actual,
+                "zorder": zorder, "verified": actual is not None}
 
     def screenshot(self, window_title=None, window_handle=None) -> dict:
         """창 캡처 PNG 저장. 스크롤로도 요소 못 찾을 때 화면 확인용.
@@ -768,8 +1345,15 @@ class PywinautoBackend:
         # Win32 열거로 보탠다 — ui_windows 에서 "열기"가 보여야
         # handle 로 바로 지정할 수 있다.
         try:
+            win32 = {w.get("handle"): w for w in self._win32_windows()}
+            for w in out:
+                extra = win32.get(w.get("handle")) or {}
+                w["rect"] = extra.get("rect")
+                w["z_index"] = extra.get("z_index")
+                w["foreground"] = bool(extra.get("foreground"))
+                w["owner_handle"] = extra.get("owner_handle")
             seen = {w.get("handle") for w in out}
-            for w in self._win32_windows():
+            for w in win32.values():
                 if not w.get("visible") or w.get("handle") in seen:
                     continue
                 if not w.get("title") and not w.get("is_dialog"):
@@ -780,50 +1364,107 @@ class PywinautoBackend:
                     "class_name": w.get("class_name"),
                     "process_id": w.get("process_id"),
                     "process_name": _process_name(w.get("process_id")),
-                    "active": False,
+                    "active": bool(w.get("foreground")),
                     "is_dialog": bool(w.get("is_dialog")),
+                    "rect": w.get("rect"),
+                    "z_index": w.get("z_index"),
+                    "foreground": bool(w.get("foreground")),
+                    "owner_handle": w.get("owner_handle"),
                 })
         except Exception:
             pass
+        out.sort(key=lambda w: (w.get("z_index") is None,
+                                w.get("z_index") or 0))
         for w in out:
             w.setdefault("is_dialog",
                          w.get("class_name") == FILE_DIALOG_CLASS)
         return out
 
+    def _element_summary(self, elem) -> dict:
+        return _candidate_summary(
+            _safe(elem.window_text),
+            _safe(lambda: elem.element_info.automation_id),
+            _safe(lambda: elem.element_info.control_type),
+            _center(elem))
+
+    def _diagnostic_candidates(self, win) -> list:
+        out, seen = [], set()
+        try:
+            elems = []
+            for ctype in ("Edit", "Button", "ComboBox"):
+                try:
+                    elems.extend(win.descendants(control_type=ctype))
+                except Exception:
+                    pass
+        except Exception:
+            elems = []
+        for elem in elems:
+            cand = self._element_summary(elem)
+            if not cand.get("name") and not cand.get("automation_id"):
+                continue
+            key = json.dumps(cand, ensure_ascii=False, sort_keys=True)
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(cand)
+            if len(out) >= 20:
+                break
+        return out
+
     def _find(self, window_title, name, automation_id, control_type,
               window_handle=None, near_text=None, nth=None):
         win = self._window(window_title, window_handle)
-        criteria: dict[str, Any] = {}
-        if name:
-            criteria["title"] = name
-        if automation_id:
-            criteria["auto_id"] = automation_id
-        if control_type:
-            criteria["control_type"] = control_type
-        if not criteria:
-            raise FSError("name 또는 automation_id 가 필요합니다.", "UNKNOWN_COMMAND")
-        if near_text is None and nth is None:
-            elem = win.child_window(**criteria)
-            if not elem.exists(timeout=5):
-                raise FSError("UI 요소를 찾을 수 없습니다.", "UI_ELEMENT_NOT_FOUND")
-            return elem
-        # 중복 요소(곡마다 같은 버튼 등): near_text(곡 제목) 근처/같은 부모
-        # 항목 안의 것만, 또는 nth 번째를 고른다.
-        try:
-            hits = win.descendants(**criteria)
-        except Exception:
-            hits = []
-        if not hits:
-            # descendants(criteria)가 빈 결과인 경우 수동 필터 폴백
+        if name is None and automation_id is None:
+            raise FSError("name 또는 automation_id 가 필요합니다.",
+                          "UNKNOWN_COMMAND")
+        query = {"name": name, "automation_id": automation_id,
+                 "control_type": control_type, "near_text": near_text,
+                 "nth": nth}
+        win_name = _safe(win.window_text)
+        win_handle = getattr(win.element_info, "handle", None) or window_handle
+
+        def collect():
+            # automation_id/control_type으로 먼저 좁히고, 이름은 앞뒤
+            # 공백을 무시해 수동 비교한다(v1.33: `개요 ` 탭).
             try:
-                hits = [e for e in win.descendants()
-                        if (not name or _safe(e.window_text) == name)
-                        and (not automation_id or _safe(lambda e=e: e.element_info.automation_id) == automation_id)
-                        and (not control_type or _safe(lambda e=e: e.element_info.control_type) == control_type)]
+                if automation_id:
+                    pool = win.descendants(auto_id=automation_id)
+                elif control_type:
+                    pool = win.descendants(control_type=control_type)
+                else:
+                    pool = win.descendants()
             except Exception:
-                hits = []
+                try:
+                    pool = win.descendants()
+                except Exception:
+                    pool = []
+            return [e for e in pool if _ui_element_matches(
+                _safe(e.window_text),
+                _safe(lambda e=e: e.element_info.automation_id),
+                _safe(lambda e=e: e.element_info.control_type),
+                want_name=name, want_automation_id=automation_id,
+                want_control_type=control_type)]
+
+        # 화면 로딩을 잠깐 기다린다. 기존 child_window.exists(5초)와 같은
+        # 상한이되, 찾으면 즉시 반환한다.
+        import time as _t
+        deadline = _t.time() + 5
+        hits = collect()
+        while not hits and _t.time() < deadline:
+            _t.sleep(0.25)
+            hits = collect()
         if not hits:
-            raise FSError("UI 요소를 찾을 수 없습니다.", "UI_ELEMENT_NOT_FOUND")
+            same = 0
+            if name is not None:
+                try:
+                    same = sum(
+                        1 for e in win.descendants()
+                        if _norm_ui_name(_safe(e.window_text))
+                        == _norm_ui_name(name))
+                except Exception:
+                    same = 0
+            raise _not_found_error(query, win_name, win_handle,
+                                   self._diagnostic_candidates(win), same)
         if near_text:
             anchors = []
             try:
@@ -832,7 +1473,6 @@ class PywinautoBackend:
             except Exception:
                 anchors = []
             def score(elem):
-                # 같은 부모 항목 안에 앵커가 있으면 최우선, 아니면 거리
                 try:
                     parent = elem.parent()
                     sib_texts = [_safe(c.window_text) for c in parent.children()]
@@ -852,18 +1492,34 @@ class PywinautoBackend:
                     if c[0] is not None and ac[0] is not None:
                         best = min(best, abs(c[1]-ac[1]) + abs(c[0]-ac[0])//4)
                 return 2 + best
-            hits = sorted(hits, key=score)
-            if score(hits[0]) >= 2 + 10**9:
-                raise FSError("near_text 근처 요소를 찾을 수 없습니다: %s" % near_text,
-                              "UI_ELEMENT_NOT_FOUND")
+            scored = sorted(((score(e), e) for e in hits),
+                            key=lambda item: item[0])
+            if scored[0][0] >= 2 + 10**9:
+                raise _not_found_error(
+                    query, win_name, win_handle,
+                    self._diagnostic_candidates(win), len(hits))
+            if nth is None:
+                best = scored[0][0]
+                tied = [e for sc, e in scored if sc == best]
+                if len(tied) > 1:
+                    raise _ambiguous_error(
+                        query, [self._element_summary(e) for e in tied],
+                        win_name, win_handle)
+                return tied[0]
+            hits = [e for _sc, e in scored]
+        if nth is None and len(hits) > 1:
+            raise _ambiguous_error(
+                query, [self._element_summary(e) for e in hits],
+                win_name, win_handle)
         idx = nth or 0
         if idx >= len(hits):
-            raise FSError("nth=%d 요소가 없습니다(총 %d개)." % (idx, len(hits)),
-                          "UI_ELEMENT_NOT_FOUND")
+            raise _not_found_error(query, win_name, win_handle,
+                                   self._diagnostic_candidates(win),
+                                   len(hits))
         return hits[idx]
 
     def tree_snapshot(self, window_title=None, window_handle=None,
-                      max_nodes=MAX_TREE_NODES) -> dict:
+                      max_nodes=MAX_TREE_NODES, include_rect=False) -> dict:
         win = self._window(window_title, window_handle)
         count = [0]
 
@@ -873,6 +1529,24 @@ class PywinautoBackend:
                     "control_type": _safe(lambda: elem.element_info.control_type),
                     "automation_id": _safe(lambda: elem.element_info.automation_id),
                     "children": []}
+            if node["control_type"] in ("Edit", "ComboBox"):
+                try:
+                    value = elem.get_value()
+                except Exception:
+                    value = None
+                if value:
+                    node["value"] = str(value)[:SNAPSHOT_VALUE_MAX]
+            if include_rect:
+                # ui_snapshot ref 의 좌표 폴백용. rect 를 못 읽는 요소는
+                # rect 없이 나가고, 클릭은 이름/automation_id 로만 된다.
+                try:
+                    rect = elem.rectangle()
+                    node["rect"] = [int(rect.left), int(rect.top),
+                                    int(rect.right), int(rect.bottom)]
+                    node["center"] = [(node["rect"][0] + node["rect"][2]) // 2,
+                                      (node["rect"][1] + node["rect"][3]) // 2]
+                except Exception:
+                    pass
             if depth < 25 and count[0] < max_nodes:
                 for child in elem.children():
                     if count[0] >= max_nodes:
@@ -881,6 +1555,7 @@ class PywinautoBackend:
             return node
 
         return {"window": _safe(win.window_text), "tree": walk(win),
+                "window_handle": getattr(win.element_info, "handle", None),
                 "nodes": count[0], "truncated": count[0] >= max_nodes}
 
     def read(self, name=None, automation_id=None, control_type=None,
@@ -924,19 +1599,27 @@ class PywinautoBackend:
                         method = "selection_item"
                     except Exception:
                         raise FSError(
-                    "클릭 실패 — 이 요소가 InvokePattern을 지원하지 않거나 "
-                    "PC 화면이 잠겨 있습니다. 모니터를 켜고 화면 잠금을 "
-                    "푼 뒤 다시 시도해 주세요. (%s)" % "; ".join(errors),
-                    "UI_CLICK_FAILED")
+                    "클릭 실패 — 요소(%s)는 찾았지만 Invoke/Expand/"
+                    "Selection 패턴을 지원하지 않습니다. 화면 잠금으로 "
+                    "단정하지 않습니다. ui_snapshot 좌표로 ui_click_at을 "
+                    "쓰거나 다른 요소를 고르세요. (%s)"
+                    % (_norm_ui_name(_safe(elem.window_text)),
+                       "; ".join(errors)),
+                    "UI_CLICK_NO_PATTERN",
+                    {"element": self._element_summary(elem),
+                     "window": window_title,
+                     "window_handle": window_handle,
+                     "pattern_errors": errors,
+                     "recommended": "ui_click_at"})
         return {"clicked": _safe(elem.window_text), "method": method,
                 "center": _center(elem)}
 
     def _point_target(self, x, y, window_title, window_handle, relative_to):
         """좌표가 가리키는 대상 창의 자식 HWND 를 찾는다 (클릭/휠 공용).
 
-        창 범위 밖 좌표, 다른 창에 가려진 지점은 거부한다 — 엉뚱한 창을
-        조작해놓고 성공으로 보고하는 일을 막기 위해서다.
-        반환: (win, target_hwnd, screen_point, client_point, user32)
+        창 범위 밖 좌표는 거부한다. 다른 창에 가려진 지점도 대상 창
+        자식 HWND 에 직접 보내며 occluded 로 표시한다 (v1.31).
+        반환: (win, target_hwnd, screen_point, client_point, user32, occluded)
         """
         import ctypes
         from ctypes import wintypes
@@ -958,28 +1641,40 @@ class PywinautoBackend:
             x, y, relative_to,
             (rect.left, rect.top, rect.right, rect.bottom))
 
-        # 그 지점에서 실제로 보이는 최상위 자식 창을 찾는다.
+        # v1.31: 다른 창에 가려져 있어도 대상 창 자식 HWND 에 직접
+        # 메시지를 보낸다 (Owner #4432: 뒤에 있어도 컨트롤).
+        # WindowFromPoint 는 가린 창을 주므로, 대상 루트 안에서
+        # ChildWindowFromPointEx 로 재귀 탐색한다.
         user32.WindowFromPoint.restype = wintypes.HWND
         user32.WindowFromPoint.argtypes = [wintypes.POINT]
-        target = user32.WindowFromPoint(wintypes.POINT(screen[0], screen[1]))
-        if not target:
-            raise FSError("좌표(%d, %d)에 창이 없습니다." % tuple(screen),
-                          "UI_CLICK_FAILED")
+        user32.GetAncestor.restype = wintypes.HWND
+        user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+        user32.ChildWindowFromPointEx.restype = wintypes.HWND
+        user32.ChildWindowFromPointEx.argtypes = [
+            wintypes.HWND, wintypes.POINT, wintypes.UINT]
         GA_ROOT = 2
-        if user32.GetAncestor(target, GA_ROOT) != \
-                user32.GetAncestor(hwnd, GA_ROOT):
-            raise FSError(
-                "좌표(%d, %d)는 대상 창이 아니라 다른 창에 가려져 "
-                "있습니다. 창을 앞으로 가져오지 않으므로 조작을 "
-                "보내지 않았습니다. 창 지정과 좌표를 확인하세요."
-                % tuple(screen), "UI_CLICK_FAILED")
+        visible = user32.WindowFromPoint(
+            wintypes.POINT(screen[0], screen[1]))
+        occluded = bool(visible) and user32.GetAncestor(
+            visible, GA_ROOT) != user32.GetAncestor(hwnd, GA_ROOT)
+        CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT = 0x0001, 0x0004
+        target = hwnd
+        for _ in range(32):
+            pt = wintypes.POINT(screen[0], screen[1])
+            if not user32.ScreenToClient(target, ctypes.byref(pt)):
+                break
+            child = user32.ChildWindowFromPointEx(
+                target, pt, CWP_SKIPINVISIBLE | CWP_SKIPTRANSPARENT)
+            if not child or int(child) == int(target):
+                break
+            target = child
 
         # 화면 좌표 → 대상 자식 창의 클라이언트 좌표
         pt = wintypes.POINT(screen[0], screen[1])
         if not user32.ScreenToClient(target, ctypes.byref(pt)):
             raise FSError("클라이언트 좌표 변환에 실패했습니다.",
                           "UI_CLICK_FAILED")
-        return win, target, screen, pt, user32
+        return win, target, screen, pt, user32, occluded
 
     @staticmethod
     def _target_class(user32, target) -> str:
@@ -1003,20 +1698,21 @@ class PywinautoBackend:
         PostMessage 마우스를 무시할 수 있어, 클릭 반영 여부는 이후
         캡처/ui_tree 로 확인해야 한다 (verified=False 로 표시).
         """
-        win, target, screen, pt, user32 = self._point_target(
+        win, target, screen, pt, user32, occluded = self._point_target(
             x, y, window_title, window_handle, relative_to)
         lparam = _pack_lparam(pt.x, pt.y)
         import time as _t
         for msg, wparam in _click_messages(button):
             if not user32.PostMessageW(target, msg, wparam, lparam):
                 raise FSError(
-                    "클릭 메시지 전송 실패(0x%04X). 화면이 잠겨 있을 수 "
-                    "있습니다." % msg, "UI_CLICK_FAILED")
+                    "클릭 메시지 전송 실패(0x%04X)." % msg, "UI_CLICK_FAILED")
             if msg in (WM_LBUTTONDOWN, WM_RBUTTONDOWN):
                 _t.sleep(0.05)  # down/up 사이 간격 (앱이 클릭으로 인식하게)
         return {"clicked_at": [x, y], "center": screen, "button": button,
                 "relative_to": relative_to, "method": "post_message_click",
                 "window": _safe(win.window_text),
+                "window_handle": window_handle,
+                "occluded_by_other_window": occluded,
                 "target_class": self._target_class(user32, target),
                 "client": [pt.x, pt.y], "sent": True, "verified": False,
                 "note": "클릭 메시지 전송까지만 확인했습니다. 반영 여부는 "
@@ -1032,7 +1728,7 @@ class PywinautoBackend:
         (1칸=delta 120), direction down/up/left/right.
         좌표 규칙은 click_at 과 같다. 전송까지만 확인한다(verified=False).
         """
-        win, target, screen, pt, user32 = self._point_target(
+        win, target, screen, pt, user32, occluded = self._point_target(
             x, y, window_title, window_handle, relative_to)
         # 휠이 그 지점 위에 있는 것처럼 먼저 move 를 보낸다 (클라이언트 좌표)
         user32.PostMessageW(target, WM_MOUSEMOVE, 0, _pack_lparam(pt.x, pt.y))
@@ -1044,13 +1740,14 @@ class PywinautoBackend:
         for _ in range(amount):
             if not user32.PostMessageW(target, msg, wparam, lparam):
                 raise FSError(
-                    "휠 메시지 전송 실패(0x%04X). 화면이 잠겨 있을 수 "
-                    "있습니다." % msg, "UI_SCROLL_FAILED")
+                    "휠 메시지 전송 실패(0x%04X)." % msg, "UI_SCROLL_FAILED")
             _t.sleep(0.03)
         return {"scrolled_at": [x, y], "center": screen,
                 "direction": direction, "amount": amount,
                 "relative_to": relative_to, "method": "post_message_wheel",
                 "window": _safe(win.window_text),
+                "window_handle": window_handle,
+                "occluded_by_other_window": occluded,
                 "target_class": self._target_class(user32, target),
                 "client": [pt.x, pt.y], "sent": True, "verified": False,
                 "note": "휠 메시지 전송까지만 확인했습니다. 반영 여부는 "
@@ -1175,8 +1872,7 @@ class PywinautoBackend:
         # 마지막: 대화상자에 WM_COMMAND(IDOK/IDCANCEL)
         if user32.PostMessageW(hwnd, WM_COMMAND, btn_id, 0):
             return "win32_wm_command"
-        raise FSError("대화상자 버튼 클릭 메시지를 보내지 못했습니다. "
-                      "화면이 잠겨 있을 수 있습니다.", "UI_CLICK_FAILED")
+        raise FSError("대화상자 버튼 클릭 메시지를 보내지 못했습니다.", "UI_CLICK_FAILED")
 
     def file_dialog(self, path=None, action="open", window_title=None,
                     window_handle=None, timeout_seconds=5,
@@ -1314,11 +2010,16 @@ class PywinautoBackend:
                 # 커서·포커스 폴백(click_input/type_keys)은 쓰지 않는다 —
                 # 모니터 꺼짐/활성 데스크톱 없음에서 실패하기 때문이다.
                 raise FSError(
-                    "입력 실패 — 입력칸이 ValuePattern 값 설정을 지원하지 "
-                    "않거나 PC 화면이 잠겨 있습니다. 모니터를 켜고 화면 "
-                    "잠금을 푼 뒤 다시 시도해 주세요. (%s)"
-                    % "; ".join(errors),
-                    "UI_TYPE_FAILED")
+                    "입력 실패 — 요소(%s)는 찾았지만 ValuePattern 값 "
+                    "설정을 지원하지 않습니다. 화면 잠금으로 단정하지 "
+                    "않습니다. (%s)"
+                    % (_norm_ui_name(_safe(elem.window_text)),
+                       "; ".join(errors)),
+                    "UI_TYPE_NO_PATTERN",
+                    {"element": self._element_summary(elem),
+                     "window": window_title,
+                     "window_handle": window_handle,
+                     "pattern_errors": errors})
         return {"typed_into": _safe(elem.window_text), "length": len(text),
                 "method": method, "center": _center(elem)}
 
@@ -1335,7 +2036,7 @@ class PywinautoBackend:
         WM_KEYDOWN, WM_KEYUP = 0x0100, 0x0101
         user32 = ctypes.windll.user32
         if not user32.PostMessageW(hwnd, WM_KEYDOWN, vk, 0):
-            raise FSError("키 전송 실패(PostMessage). 화면이 잠겨 있을 수 있습니다.",
+            raise FSError("키 전송 실패(PostMessage).",
                           "UI_CLICK_FAILED")
         user32.PostMessageW(hwnd, WM_KEYUP, vk, 0)
         return {"key": key, "method": "post_message"}
@@ -1431,8 +2132,9 @@ class PywinautoBackend:
                     "direction": direction, "amount": amount,
                     "method": "post_message_vscroll", "center": center}
         raise FSError(
-            "스크롤 실패 — 이 창/요소가 ScrollPattern을 지원하지 않거나 "
-            "PC 화면이 잠겨 있습니다. (%s)" % "; ".join(errors),
+            "스크롤 실패 — 이 창/요소가 ScrollPattern/휠 메시지를 "
+            "지원하지 않습니다. 화면 잠금으로 단정하지 않습니다. (%s)"
+            % "; ".join(errors),
             "UI_SCROLL_FAILED")
 
     # -- ui_tabs -----------------------------------------------------------
@@ -1569,8 +2271,8 @@ class PywinautoBackend:
                     errors.append("%s: %s" % (name, exc))
             if method is None:
                 raise FSError(
-                    "탭 선택 실패 — 이 탭이 SelectionItemPattern을 지원하지 "
-                    "않거나 PC 화면이 잠겨 있습니다. (%s)"
+                    "탭 선택 실패 — 이 탭이 SelectionItem/Invoke 패턴을 "
+                    "지원하지 않습니다. 화면 잠금으로 단정하지 않습니다. (%s)"
                     % "; ".join(errors), "UI_TAB_SELECT_FAILED")
             # 선택 반영 확인 (브라우저가 비동기일 수 있어 한 번 쉬고 재확인)
             if not self._tab_is_selected(elem):
@@ -2199,23 +2901,489 @@ class FileWriter:
                 "append": bool(append), "existed": existed, "backup": backup}
 
 
+# ---------------------------------------------------------------------------
+# v1.32 — ui_snapshot ref + ui_macro
+# ---------------------------------------------------------------------------
+#
+# 결정(2026-12-17): 매크로는 단계 최대 30개, 전체 120초, 단계별
+# 타임아웃, 실패 시 즉시 중단하고 단계/원인 반환, 전송·게시·삭제·결제
+# 확정 동작은 매크로 안에서 거부(단일 동사로 따로 승인), 마지막 단계는
+# verify 필수, execution_id 중복 방지(로컬 7일), 캡처는 실패 시에만
+# 옵션. 스냅샷 ref 는 90초 지나면 stale 로 거부하되, 같은 요소를 유일하게
+# 재해결할 수 있으면 그 요소로 이어서 실행한다(v1.33).
+#
+# 브라우저 확장 브리지는 이번 버전에 넣지 않는다. 다음 단계로, 읽기
+# 전용(DOM 스냅샷/읽기)부터 여는 것으로 README/API_SPEC 에 명시했다.
+
+MACRO_MAX_STEPS = 30
+MACRO_MAX_TOTAL_SECONDS = 120
+MACRO_DEFAULT_STEP_TIMEOUT = 15
+MACRO_EXECUTION_TTL_SECONDS = 7 * 24 * 3600  # execution_id 로컬 보관 7일
+SNAPSHOT_REF_TTL_SECONDS = 90
+
+#: 매크로 단계로 재사용할 수 있는 기존 ui_* 동사 (+ verify).
+#: screenshot 은 capture_on_failure 옵션으로만, run_program/open_chrome/
+#: write_file 은 매크로 밖 단일 동사로만, ui_macro 중첩은 금지.
+MACRO_STEP_VERBS = {
+    "ui_windows", "ui_tree", "ui_snapshot", "ui_read", "ui_click",
+    "ui_click_ref", "ui_click_at", "ui_scroll_at", "ui_file_dialog",
+    "ui_type", "ui_type_ref", "ui_key", "ui_scroll", "ui_tabs",
+    "ui_window_snap", "ui_window_select", "ui_window_release",
+    "ui_window_move",
+}
+
+_EXECUTION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+
+# 확정 동작 가드레일: 이름에 이 말이 들어가면 매크로 클릭을 거부한다.
+# 보수적이다("삭제된 항목" 폴더 클릭도 막힌다) — 그런 클릭은 매크로
+# 밖 단일 ui_click 으로 하면 된다. 이름만으로 확정 동작인지 알 수
+# 없는 경우(좌표 클릭, automation_id 만 있는 클릭)는 label 선언을
+# 요구해 같은 검사를 태운다. 그래도 이름이 거짓이면 못 잡는
+# 가드레일이지 증명은 아니다.
+_FINAL_KOREAN = ("전송", "보내기", "게시", "발행", "삭제", "지우기",
+                 "결제", "송금", "이체", "구매확정", "주문확정", "업로드")
+_FINAL_ENGLISH_RE = re.compile(
+    r"\b(send|publish|delete|remove|submit|checkout|pay\s+now|"
+    r"place\s+order|confirm\s+(payment|order|purchase)|post)\b",
+    re.IGNORECASE)
+_FINAL_ID_TOKENS = {"send", "publish", "delete", "remove", "submit",
+                    "checkout", "pay", "payment", "post"}
+_FINAL_INTENTS = {"send", "publish", "post", "delete", "remove", "pay",
+                  "payment", "checkout", "submit", "전송", "게시",
+                  "삭제", "결제"}
+
+
+class MacroFailure(FSError):
+    """매크로 실패. data 에 단계별 결과·실패 단계·원인·캡처 경로를 담아
+    hub_client 가 failed 결과의 data 로 그대로 실어 보낸다."""
+
+    def __init__(self, message: str, code: Optional[str] = None,
+                 data: Optional[dict] = None):
+        super().__init__(message, code)
+        self.data = data or {}
+
+
+def _final_text_reason(text: Any, *, automation_id: bool = False) -> Optional[str]:
+    raw = str(text or "").strip()
+    if not raw:
+        return None
+    compact = re.sub(r"\s+", "", raw)
+    for word in _FINAL_KOREAN:
+        if word in compact:
+            return "'%s' 확정 동작으로 보이는 대상(%s)" % (word, raw[:60])
+    if _FINAL_ENGLISH_RE.search(raw):
+        return "전송·게시·삭제·결제 확정 동작으로 보이는 대상(%s)" % raw[:60]
+    if automation_id:
+        tokens = {t.lower() for t in re.findall(
+            r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|\d+", raw)}
+        hit = tokens & _FINAL_ID_TOKENS
+        if hit:
+            return "automation_id(%s)가 확정 동작으로 보입니다" % raw[:60]
+    return None
+
+
+def _step_final_reason(command: str, args: dict, step: dict) -> Optional[str]:
+    """단계가 확정 동작이면 거부 사유, 아니면 None."""
+    for src in (step, args):
+        if src.get("final") is True or src.get("final_action") is True \
+                or src.get("is_final") is True:
+            return "final 로 표시된 확정 동작"
+        intent = str(src.get("intent") or src.get("action_kind")
+                     or "").strip().lower()
+        if intent in _FINAL_INTENTS:
+            return "intent=%s 확정 동작" % intent
+    if command == "ui_key":
+        key = str(args.get("key") or "").strip().lower()
+        key = KEY_ALIASES.get(key, key)
+        if key == "enter":
+            # 채팅 전송·폼 제출이 될 수 있어 매크로 안에서는 막는다.
+            # Enter 가 필요하면 매크로 뒤 단일 ui_key 로 따로 보낸다.
+            return "ui_key enter 는 전송·제출이 될 수 있는 확정 동작"
+        return None
+    if command == "ui_click":
+        reason = _final_text_reason(args.get("name"))
+        if reason:
+            return reason
+        reason = _final_text_reason(args.get("automation_id"),
+                                    automation_id=True)
+        if reason:
+            return reason
+        label = step.get("label") or args.get("label") \
+            or args.get("target_label")
+        return _final_text_reason(label)
+    if command == "ui_click_at":
+        label = step.get("label") or args.get("label") \
+            or args.get("target_label") or args.get("target")
+        return _final_text_reason(label)
+    if command == "ui_click_ref":
+        # 실제 요소 이름은 실행 시점에 스냅샷에서 확인한다.
+        label = step.get("label") or args.get("label") \
+            or args.get("target_label")
+        return _final_text_reason(label)
+    return None
+
+
+_VERIFY_CONDITIONS = ("text_contains", "contains", "not_contains",
+                      "absent_text", "equals", "text_equals", "ref",
+                      "name", "automation_id")
+
+
+def _normalize_macro_args(args: dict) -> dict:
+    """ui_macro 인자 검증·정규화. 여기서 거부되면 execution_id 는
+    소모되지 않는다(아직 아무 동작도 안 했으므로 고쳐서 재사용 가능)."""
+    if not isinstance(args, dict):
+        raise FSError("ui_macro args 가 필요합니다.", "UNKNOWN_COMMAND")
+    execution_id = args.get("execution_id")
+    if not isinstance(execution_id, str) \
+            or not _EXECUTION_ID_RE.match(execution_id.strip()):
+        raise FSError(
+            "execution_id 가 필요합니다(영문/숫자/._:-, 최대 128자). "
+            "매크로마다 새 값을 주고, 같은 값 재전송은 중복으로 "
+            "거부됩니다(로컬 7일 보관).", "UNKNOWN_COMMAND")
+    execution_id = execution_id.strip()
+    total = args.get("timeout_seconds", MACRO_MAX_TOTAL_SECONDS)
+    if isinstance(total, bool) or not isinstance(total, (int, float)) \
+            or not 0 < total <= MACRO_MAX_TOTAL_SECONDS:
+        raise FSError("timeout_seconds(전체)는 0 초과 %d 이하 숫자여야 "
+                      "합니다." % MACRO_MAX_TOTAL_SECONDS, "UNKNOWN_COMMAND")
+    capture = args.get("capture_on_failure", False)
+    if not isinstance(capture, bool):
+        raise FSError("capture_on_failure 는 true/false 여야 합니다.",
+                      "UNKNOWN_COMMAND")
+    raw_steps = args.get("steps")
+    if not isinstance(raw_steps, list) or not raw_steps:
+        raise FSError("steps 배열이 필요합니다(최대 %d단계, 마지막은 "
+                      "verify)." % MACRO_MAX_STEPS, "UNKNOWN_COMMAND")
+    if len(raw_steps) > MACRO_MAX_STEPS:
+        raise FSError("steps 는 최대 %d단계입니다(받은 단계 %d개). "
+                      "나눠서 보내세요."
+                      % (MACRO_MAX_STEPS, len(raw_steps)), "UNKNOWN_COMMAND")
+    if len(raw_steps) < 2:
+        raise FSError("steps 는 동작 단계 + 마지막 verify 로 최소 "
+                      "2단계여야 합니다.", "UNKNOWN_COMMAND")
+    steps = []
+    for i, raw in enumerate(raw_steps):
+        where = "%d번째 단계" % (i + 1)
+        if not isinstance(raw, dict):
+            raise FSError("%s가 객체가 아닙니다." % where, "UNKNOWN_COMMAND")
+        command = raw.get("command") or raw.get("verb")
+        if command is None and isinstance(raw.get("verify"), dict):
+            command = "verify"
+            step_args = dict(raw["verify"])
+        elif isinstance(raw.get("args"), dict):
+            step_args = copy.deepcopy(raw["args"])
+        elif raw.get("args") is not None:
+            raise FSError("%s args 는 객체여야 합니다." % where,
+                          "UNKNOWN_COMMAND")
+        else:
+            # {"command":"ui_click","name":"..."} 평면 형태도 받는다.
+            step_args = {k: copy.deepcopy(v) for k, v in raw.items()
+                         if k not in ("command", "verb", "timeout_seconds",
+                                      "label", "final", "final_action",
+                                      "is_final", "intent", "action_kind")}
+        command = str(command or "").strip()
+        if command == "ui_macro":
+            raise FSError("%s: ui_macro 중첩은 안 됩니다." % where,
+                          "UNKNOWN_COMMAND")
+        if command != "verify" and command not in MACRO_STEP_VERBS:
+            raise FSError(
+                "%s: 매크로 단계로 쓸 수 없는 동사입니다: %s. 단계는 "
+                "기존 ui_* 동사와 verify 만 됩니다(screenshot 은 "
+                "capture_on_failure 로, run_program/write_file 은 "
+                "단일 동사로)." % (where, command or "(없음)"),
+                "UNKNOWN_COMMAND")
+        timeout = raw.get("timeout_seconds")
+        if timeout is None and command == "verify":
+            timeout = step_args.pop("timeout_seconds", None)
+        if timeout is None:
+            timeout = MACRO_DEFAULT_STEP_TIMEOUT
+        if isinstance(timeout, bool) \
+                or not isinstance(timeout, (int, float)) \
+                or not 0 < timeout <= MACRO_MAX_TOTAL_SECONDS:
+            raise FSError("%s timeout_seconds 는 0 초과 %d 이하 숫자여야 "
+                          "합니다." % (where, MACRO_MAX_TOTAL_SECONDS),
+                          "UNKNOWN_COMMAND")
+        if command == "verify" and not any(
+                step_args.get(k) not in (None, "")
+                for k in _VERIFY_CONDITIONS):
+            raise FSError(
+                "%s verify 조건이 없습니다. text_contains / "
+                "not_contains / equals / name·automation_id / ref 중 "
+                "하나 이상 주세요." % where, "UNKNOWN_COMMAND")
+        if command == "ui_click_at" and not (
+                raw.get("label") or step_args.get("label")
+                or step_args.get("target_label")
+                or step_args.get("target")):
+            raise FSError(
+                "%s ui_click_at 은 label(무엇을 누르는지)이 필요합니다. "
+                "좌표만으로는 전송·게시·삭제·결제 확정 동작인지 "
+                "검사할 수 없습니다." % where, "UNKNOWN_COMMAND")
+        if command == "ui_click" and not step_args.get("name") \
+                and not step_args.get("automation_id") and not (
+                raw.get("label") or step_args.get("label")
+                or step_args.get("target_label")):
+            raise FSError(
+                "%s ui_click 은 name, automation_id 또는 label 이 "
+                "필요합니다." % where, "UNKNOWN_COMMAND")
+        reason = _step_final_reason(command, step_args, raw)
+        if reason:
+            raise FSError(
+                "%s 거부: %s. 전송·게시·삭제·결제 확정 동작은 매크로 "
+                "안에 넣지 말고, 매크로가 끝난 뒤 단일 동사로 따로 "
+                "승인받아 실행하세요." % (where, reason),
+                "UI_MACRO_FINAL_ACTION_DENIED")
+        steps.append({"command": command, "args": step_args,
+                      "timeout_seconds": float(timeout),
+                      "label": raw.get("label") or step_args.get("label")
+                      or step_args.get("target_label")})
+    if steps[-1]["command"] != "verify":
+        raise FSError(
+            "마지막 단계는 verify 여야 합니다(지금 마지막: %s). "
+            "동작이 실제로 반영됐는지 확인하는 verify 를 끝에 "
+            "붙이세요." % steps[-1]["command"], "UNKNOWN_COMMAND")
+    window_handle = args.get("window_handle")
+    if window_handle is not None and (isinstance(window_handle, bool)
+                                      or not isinstance(window_handle, int)):
+        raise FSError("window_handle 은 정수여야 합니다.", "UNKNOWN_COMMAND")
+    expected_handle = args.get("expected_window_handle")
+    if expected_handle is not None and (
+            isinstance(expected_handle, bool)
+            or not isinstance(expected_handle, int)):
+        raise FSError("expected_window_handle 은 정수여야 합니다.",
+                      "UNKNOWN_COMMAND")
+    return {"execution_id": execution_id, "steps": steps,
+            "timeout_seconds": float(total),
+            "capture_on_failure": capture,
+            "window_title": args.get("window_title"),
+            "window_handle": window_handle,
+            "expected_window_title": args.get("expected_window_title"),
+            "expected_window_handle": expected_handle}
+
+
+def _parse_ref(value: Any) -> int:
+    """ref 번호 정규화: 12 / "12" / "e12" / "ref-12" 모두 받는다."""
+    if isinstance(value, bool):
+        raise FSError("ref 는 번호여야 합니다: %r" % (value,),
+                      "UNKNOWN_COMMAND")
+    if isinstance(value, int):
+        ref = value
+    elif isinstance(value, str):
+        match = re.fullmatch(r"(?:e|ref-?)?(\d+)", value.strip().lower())
+        if not match:
+            raise FSError("ref 는 번호여야 합니다: %r" % (value,),
+                          "UNKNOWN_COMMAND")
+        ref = int(match.group(1))
+    else:
+        raise FSError("ref 는 번호여야 합니다: %r" % (value,),
+                      "UNKNOWN_COMMAND")
+    if ref < 1:
+        raise FSError("ref 는 1 이상이어야 합니다: %r" % (value,),
+                      "UNKNOWN_COMMAND")
+    return ref
+
+
+def _summarize_step_data(data: Any) -> Any:
+    """단계 결과를 매크로 결과에 실을 크기로 줄인다(트리 전체 방지)."""
+    if not isinstance(data, dict):
+        return data
+    try:
+        size = len(json.dumps(data, ensure_ascii=False, default=str))
+    except Exception:
+        size = 0
+    if size <= 8000:
+        return data
+    keep = {}
+    for key in ("window", "window_handle", "snapshot_id", "ref_count",
+                "nodes", "truncated", "count", "clicked", "typed_into",
+                "selected", "bound_window", "verified", "checks"):
+        if key in data:
+            keep[key] = data[key]
+    keep["truncated_data"] = True
+    keep["note"] = "단계 결과가 커서 요약만 실었습니다(%d자)." % size
+    return keep
+
+
+def _strip_screenshot_path(data: Any) -> Any:
+    """중복 응답/보관본에서 옛 캡처 경로를 뺀다(다시 업로드 방지)."""
+    if isinstance(data, dict):
+        return {k: _strip_screenshot_path(v) for k, v in data.items()
+                if k != "screenshot_path"}
+    if isinstance(data, list):
+        return [_strip_screenshot_path(v) for v in data]
+    return data
+
+
+class MacroExecutionStore:
+    """execution_id 중복 방지 저장소 (로컬 7일).
+
+    path 를 주면 SQLite 에 남겨 프로그램 재시작 뒤에도 같은
+    execution_id 가 다시 실행되지 않는다. 실행 전에 claim 으로
+    자리를 잡으므로 실행 도중 죽어도 재실행되지 않는다.
+    """
+
+    def __init__(self, path: Optional[str] = None,
+                 ttl_seconds: int = MACRO_EXECUTION_TTL_SECONDS):
+        self.path = path
+        self.ttl_seconds = ttl_seconds
+        self.storage_error: Optional[str] = None
+        self._lock = threading.Lock()
+        self._memory: dict = {}
+        self._db = None
+        if path:
+            self._connect()
+
+    def _connect(self) -> None:
+        import sqlite3
+        try:
+            os.makedirs(os.path.dirname(os.path.abspath(self.path)) or ".",
+                        exist_ok=True)
+            self._db = sqlite3.connect(self.path, check_same_thread=False,
+                                       timeout=10)
+            self._db.execute("PRAGMA journal_mode=WAL")
+            self._db.execute(
+                """CREATE TABLE IF NOT EXISTS macro_executions (
+                       execution_id TEXT PRIMARY KEY,
+                       sender TEXT,
+                       created_at REAL NOT NULL,
+                       status TEXT,
+                       result TEXT
+                   )""")
+            self._db.commit()
+        except Exception as exc:  # 디스크가 막혀도 메모리로 계속 동작
+            self._db = None
+            self.storage_error = str(exc)
+
+    def _prune_locked(self, now: float) -> None:
+        cutoff = now - self.ttl_seconds
+        for key in [k for k, v in self._memory.items()
+                    if v["created_at"] < cutoff]:
+            del self._memory[key]
+        if self._db is not None:
+            try:
+                self._db.execute(
+                    "DELETE FROM macro_executions WHERE created_at < ?",
+                    (cutoff,))
+                self._db.commit()
+            except Exception as exc:
+                self.storage_error = str(exc)
+
+    def claim(self, execution_id: str, sender: Optional[str],
+              now: float) -> Optional[dict]:
+        """자리 잡기. 이미 있으면 기존 기록을, 새로 잡으면 None."""
+        with self._lock:
+            self._prune_locked(now)
+            existing = self._memory.get(execution_id)
+            if existing is None and self._db is not None:
+                try:
+                    row = self._db.execute(
+                        "SELECT sender, created_at, status, result FROM "
+                        "macro_executions WHERE execution_id=?",
+                        (execution_id,)).fetchone()
+                except Exception as exc:
+                    self.storage_error = str(exc)
+                    row = None
+                if row:
+                    existing = {
+                        "execution_id": execution_id, "sender": row[0],
+                        "created_at": float(row[1]), "status": row[2],
+                        "result": json.loads(row[3]) if row[3] else None}
+                    self._memory[execution_id] = existing
+            if existing is not None:
+                return copy.deepcopy(existing)
+            record = {"execution_id": execution_id, "sender": sender,
+                      "created_at": now, "status": "running",
+                      "result": None}
+            self._memory[execution_id] = record
+            if self._db is not None:
+                try:
+                    self._db.execute(
+                        "INSERT INTO macro_executions "
+                        "(execution_id, sender, created_at, status, result) "
+                        "VALUES (?,?,?,?,?)",
+                        (execution_id, sender, now, "running", None))
+                    self._db.commit()
+                except Exception as exc:
+                    self.storage_error = str(exc)
+            return None
+
+    def finish(self, execution_id: str, status: str, result: dict) -> None:
+        stored = _strip_screenshot_path(copy.deepcopy(result))
+        with self._lock:
+            record = self._memory.get(execution_id)
+            if record is not None:
+                record["status"] = status
+                record["result"] = stored
+            if self._db is not None:
+                try:
+                    self._db.execute(
+                        "UPDATE macro_executions SET status=?, result=? "
+                        "WHERE execution_id=?",
+                        (status, json.dumps(stored, ensure_ascii=False,
+                                            default=str), execution_id))
+                    self._db.commit()
+                except Exception as exc:
+                    self.storage_error = str(exc)
+
+
 class ActionExecutor:
     """v1 동사 디스패치. 승인 등급 검사는 validator/processor 몫."""
 
-    VERBS = {"run_program", "ui_windows", "ui_tree", "ui_read", "ui_click",
-             "ui_click_at", "ui_scroll_at", "ui_file_dialog", "ui_type",
-             "ui_key", "ui_scroll", "ui_tabs", "screenshot", "write_file"}
+    VERBS = {"run_program", "open_chrome", "ui_windows", "ui_tree",
+             "ui_read", "ui_click", "ui_click_at", "ui_scroll_at",
+             "ui_file_dialog", "ui_type", "ui_key", "ui_scroll", "ui_tabs",
+             "ui_window_snap", "ui_window_select", "ui_window_release",
+             "ui_window_move", "screenshot", "write_file",
+             # v1.32
+             "ui_snapshot", "ui_click_ref", "ui_type_ref", "ui_macro"}
+
+    #: 창 지정을 생략하면 보낸 사람의 고정 창(ui_window_select)을 쓰는 동사.
+    #: ui_file_dialog 는 대화상자가 별도 창이라 제외한다.
+    #: ui_click_ref/ui_type_ref 는 스냅샷이 찍힌 창을 쓰고, ui_macro 는
+    #: 단계마다 이 규칙을 다시 적용한다.
+    BOUND_WINDOW_VERBS = {"ui_tree", "ui_snapshot", "ui_read", "ui_click",
+                          "ui_click_at", "ui_scroll_at", "ui_type",
+                          "ui_key", "ui_scroll", "ui_tabs",
+                          "ui_window_snap", "ui_window_move", "screenshot"}
 
     def __init__(self, runner: Optional[ProgramRunner] = None,
                  backend: Any = None, audit: Optional[Callable[[dict], None]] = None,
-                 writer: Optional[FileWriter] = None, virtual_mouse: Any = None):
+                 writer: Optional[FileWriter] = None, virtual_mouse: Any = None,
+                 *, clock: Callable[[], float] = time.time,
+                 sleep: Callable[[float], None] = time.sleep,
+                 macro_store: Optional[MacroExecutionStore] = None,
+                 macro_store_path: Optional[str] = None):
         self.runner = runner or ProgramRunner()
         self.writer = writer or FileWriter()  # 기본 꺼짐(체크 전 거부)
         self._backend = backend  # None 이면 첫 UI 동사에서 lazy 생성
         self.audit = audit or (lambda _e: None)
+        self.clock = clock
+        self.sleep = sleep
+        self.macro_store = macro_store or MacroExecutionStore(
+            macro_store_path)
         from virtual_mouse import VirtualMouse, WindowLocks
         self.virtual_mouse = virtual_mouse or VirtualMouse()
         self._window_locks = WindowLocks()
+        # 에이전트별 고정 창 (v1.31, Owner #4432): sender -> {handle,title}
+        # 창 지정을 생략한 명령이 활성 창(다른 에이전트 창)으로 가는
+        # 일을 막는다. 프로그램 재시작하면 초기화된다.
+        self._bound_windows: dict = {}
+        self._bound_lock = threading.Lock()
+        # ui_snapshot ref (v1.32): snapshot_id -> {sender, created_at,
+        # expires_at, window, window_handle, refs{번호: locator}}.
+        # 메모리에만 있고 90초 지나면 stale(유일 재해결 시 예외). 발신자별로 최신 스냅샷을
+        # 기억해 snapshot_id 없이 ref 번호만으로 쓸 수 있게 한다.
+        self._snapshots: dict = {}
+        self._latest_snapshot: dict = {}
+        self._snapshot_lock = threading.Lock()
+
+    @staticmethod
+    def _sender_key(sender) -> str:
+        return str(sender or "").strip().lstrip("@").lower()
+
+    def bound_window(self, sender) -> Optional[dict]:
+        with self._bound_lock:
+            hit = self._bound_windows.get(self._sender_key(sender))
+            return dict(hit) if hit else None
 
     @property
     def backend(self):
@@ -2223,15 +3391,724 @@ class ActionExecutor:
             self._backend = PywinautoBackend()
         return self._backend
 
-    def execute(self, command: str, args: dict, sender: Optional[str] = None) -> dict:
-        args = args or {}
-        if command in ("ui_tree", "ui_read", "ui_click", "ui_click_at", "ui_scroll_at", "ui_file_dialog", "ui_type", "ui_key", "ui_scroll", "ui_tabs", "screenshot"):
+    def _check_expected_window(self, args: dict, actual_handle=None,
+                               actual_title=None) -> None:
+        """expected_window_*와 실제 대상 창이 다르면 실행 전 거부(v1.33)."""
+        expected_handle = args.get("expected_window_handle")
+        expected_title = args.get("expected_window_title")
+        if expected_handle is not None:
+            if isinstance(expected_handle, bool) \
+                    or not isinstance(expected_handle, int):
+                raise FSError("expected_window_handle 은 정수여야 합니다.",
+                              "UNKNOWN_COMMAND")
+            if actual_handle is None or int(actual_handle) != expected_handle:
+                raise FSError(
+                    "기대한 창(handle %s)과 실제 대상 창(handle %s, %s)이 "
+                    "달라 실행하지 않았습니다. ui_windows로 확인하고 "
+                    "ui_window_select로 내 창을 고정하세요."
+                    % (expected_handle, actual_handle, actual_title or "?"),
+                    "UI_WINDOW_MISMATCH",
+                    {"expected_window_handle": expected_handle,
+                     "actual_window_handle": actual_handle,
+                     "actual_window_title": actual_title})
+        if expected_title is not None:
+            if not isinstance(expected_title, str) \
+                    or not expected_title.strip():
+                raise FSError("expected_window_title 은 비어 있지 않은 "
+                              "문자열이어야 합니다.", "UNKNOWN_COMMAND")
+            if _norm_ui_name(actual_title).casefold() \
+                    != _norm_ui_name(expected_title).casefold():
+                raise FSError(
+                    "기대한 창 제목(%s)과 실제 대상 창 제목(%s, handle %s)이 "
+                    "달라 실행하지 않았습니다. ui_windows로 확인하세요."
+                    % (expected_title, actual_title or "?", actual_handle),
+                    "UI_WINDOW_MISMATCH",
+                    {"expected_window_title": expected_title,
+                     "actual_window_handle": actual_handle,
+                     "actual_window_title": actual_title})
+
+    def _actual_window_for_args(self, args: dict, sender, bound):
+        """expected 검사에 쓸 실제 창(handle,title)을 정한다."""
+        if args.get("window_handle"):
+            handle = int(args["window_handle"])
+            title = args.get("window_title")
+            if not title:
+                try:
+                    hit = next((w for w in self.backend.windows()
+                                if int(w.get("handle") or 0) == handle), None)
+                    title = hit.get("title") if hit else None
+                except Exception:
+                    title = None
+            return handle, title
+        if args.get("window_title"):
+            try:
+                hit = _resolve_window_title(self.backend.windows(),
+                                            args["window_title"])
+            except FSError:
+                raise
+            except Exception:
+                hit = None
+            if hit:
+                return int(hit["handle"]), hit.get("title")
+            return None, args.get("window_title")
+        if bound:
+            return bound.get("handle"), bound.get("title")
+        try:
+            wins = self.backend.windows()
+            active = next((w for w in wins if w.get("active")
+                           or w.get("foreground")), None)
+            if active:
+                return active.get("handle"), active.get("title")
+            if len(wins) == 1:
+                return wins[0].get("handle"), wins[0].get("title")
+        except Exception:
+            pass
+        return None, None
+
+    def execute(self, command: str, args: dict,
+                sender: Optional[str] = None,
+                _in_macro: bool = False) -> dict:
+        args = dict(args or {})
+        # 매크로/ref 는 단계·대상 동사를 execute 로 다시 부르므로
+        # 창 락을 잡은 채 들어가지 않는다(락이 재진입 불가).
+        if command == "ui_macro":
+            if _in_macro:
+                raise FSError("ui_macro 중첩은 안 됩니다.",
+                              "UNKNOWN_COMMAND")
+            return self._execute_macro(args, sender)
+        if command in ("ui_click_ref", "ui_type_ref"):
+            return self._execute_ref(command, args, sender,
+                                     in_macro=_in_macro)
+        bound = None
+        if command in self.BOUND_WINDOW_VERBS \
+                and not args.get("window_handle") \
+                and not args.get("window_title"):
+            bound = self.bound_window(sender)
+            if bound:
+                # 고정 창이 닫혔으면 활성 창으로 폴백하지 않고
+                # backend 가 handle 없음으로 거부하게 그대로 보낸다.
+                args["window_handle"] = bound["handle"]
+        if command in self.BOUND_WINDOW_VERBS and (
+                args.get("expected_window_handle") is not None
+                or args.get("expected_window_title") is not None):
+            actual_handle, actual_title = self._actual_window_for_args(
+                args, sender, bound)
+            self._check_expected_window(
+                args, actual_handle=actual_handle,
+                actual_title=actual_title)
+        if command in ("ui_tree", "ui_snapshot", "ui_read", "ui_click", "ui_click_at", "ui_scroll_at", "ui_file_dialog", "ui_type", "ui_key", "ui_scroll", "ui_tabs", "ui_window_snap", "ui_window_select", "ui_window_move", "screenshot"):
             # 같은 창 동시 조작 방지 (AI별 가상 마우스 충돌 방지)
             lock = self._window_locks.lock_for(
                 args.get("window_handle") or args.get("window_title"))
             with lock:
-                return self._execute(command, args, sender)
-        return self._execute(command, args, sender)
+                data = self._execute(command, args, sender)
+        else:
+            data = self._execute(command, args, sender)
+        if bound and isinstance(data, dict):
+            data["bound_window"] = bound
+        return data
+
+    # -- v1.32 ui_snapshot / ref --------------------------------------
+    def _execute_snapshot(self, args: dict,
+                          sender: Optional[str] = None) -> dict:
+        """요소마다 ref 번호를 붙이되 응답은 축소·구간 조회한다(v1.33).
+
+        기본 응답에는 전체 tree를 넣지 않는다(허브 20,000자 잘림 방지).
+        elements는 offset/limit 구간만 반환하고, name_contains/
+        automation_id/control_type 필터로 깊은 요소에 바로 닿을 수 있다.
+        ref 번호 자체는 전체 트리 기준이라 구간을 바꿔도 같은 요소를
+        가리킨다. include_tree=true면 빈 필드를 뺀 축소 tree를 함께 준다.
+        """
+        max_nodes = args.get("max_nodes") or MAX_TREE_NODES
+        if isinstance(max_nodes, bool) or not isinstance(max_nodes, int) \
+                or max_nodes < 1:
+            raise FSError("max_nodes 는 1 이상 정수여야 합니다.",
+                          "UNKNOWN_COMMAND")
+        offset = args.get("offset", 0)
+        limit = args.get("limit", SNAPSHOT_DEFAULT_LIMIT)
+        if isinstance(offset, bool) or not isinstance(offset, int) \
+                or offset < 0:
+            raise FSError("offset 은 0 이상 정수여야 합니다.",
+                          "UNKNOWN_COMMAND")
+        if isinstance(limit, bool) or not isinstance(limit, int) \
+                or not 1 <= limit <= SNAPSHOT_MAX_LIMIT:
+            raise FSError("limit 은 1~%d 정수여야 합니다."
+                          % SNAPSHOT_MAX_LIMIT, "UNKNOWN_COMMAND")
+        include_tree = args.get("include_tree", False)
+        if not isinstance(include_tree, bool):
+            raise FSError("include_tree 는 true/false 여야 합니다.",
+                          "UNKNOWN_COMMAND")
+        name_contains = args.get("name_contains")
+        filter_id = args.get("automation_id")
+        filter_type = args.get("control_type")
+        for key, value in (("name_contains", name_contains),
+                           ("automation_id", filter_id),
+                           ("control_type", filter_type)):
+            if value is not None and not isinstance(value, str):
+                raise FSError("%s 는 문자열이어야 합니다." % key,
+                              "UNKNOWN_COMMAND")
+        raw = self.backend.tree_snapshot(
+            window_title=args.get("window_title"),
+            window_handle=args.get("window_handle"),
+            max_nodes=min(max_nodes, MAX_TREE_NODES), include_rect=True)
+        tree = copy.deepcopy(raw.get("tree") or {})
+        refs: dict = {}
+        all_elements = []
+        occurrence: dict = {}
+        counter = [0]
+
+        def compact_node(node, ref):
+            out = {"ref": ref}
+            name = _norm_ui_name(node.get("name"))
+            if name:
+                out["name"] = name[:SNAPSHOT_NAME_MAX]
+            if node.get("control_type"):
+                out["control_type"] = node.get("control_type")
+            if node.get("automation_id"):
+                out["automation_id"] = node.get("automation_id")
+            if node.get("center"):
+                out["center"] = node.get("center")
+            if node.get("value"):
+                out["value"] = str(node.get("value"))[:SNAPSHOT_VALUE_MAX]
+            return out
+
+        def walk(node):
+            if not isinstance(node, dict):
+                return None
+            counter[0] += 1
+            ref = counter[0]
+            name = node.get("name") or ""
+            automation_id = node.get("automation_id") or ""
+            control_type = node.get("control_type") or ""
+            key = (_norm_ui_name(name), automation_id, control_type)
+            nth = occurrence.get(key, 0)
+            occurrence[key] = nth + 1
+            center = node.get("center")
+            if not center and isinstance(node.get("rect"), (list, tuple)) \
+                    and len(node["rect"]) == 4:
+                rect = node["rect"]
+                center = [(int(rect[0]) + int(rect[2])) // 2,
+                          (int(rect[1]) + int(rect[3])) // 2]
+            locator = {"name": name, "automation_id": automation_id,
+                       "control_type": control_type, "nth": nth,
+                       "center": center, "rect": node.get("rect")}
+            refs[ref] = locator
+            compact = compact_node(dict(node, center=center), ref)
+            if name or automation_id or center:
+                # elements에는 children을 넣지 않는다(응답 폭증 방지).
+                all_elements.append(dict(compact))
+            children = []
+            for child in node.get("children") or []:
+                child_compact = walk(child)
+                if child_compact is not None:
+                    children.append(child_compact)
+            if children:
+                compact["children"] = children
+            return compact
+
+        compact_tree = walk(tree) if tree else None
+        filtered = all_elements
+        if name_contains:
+            needle = _norm_ui_name(name_contains).casefold()
+            filtered = [e for e in filtered
+                        if needle in str(e.get("name") or "").casefold()]
+        if filter_id:
+            filtered = [e for e in filtered
+                        if e.get("automation_id") == filter_id]
+        if filter_type:
+            filtered = [e for e in filtered
+                        if e.get("control_type") == filter_type]
+        page = filtered[offset:offset + limit]
+        has_more = offset + len(page) < len(filtered)
+        now = self.clock()
+        snapshot_id = uuid.uuid4().hex[:16]
+        window_handle = raw.get("window_handle") or args.get("window_handle")
+        record = {"snapshot_id": snapshot_id,
+                  "sender": self._sender_key(sender),
+                  "created_at": now,
+                  "expires_at": now + SNAPSHOT_REF_TTL_SECONDS,
+                  "window": raw.get("window"),
+                  "window_title": args.get("window_title"),
+                  "window_handle": window_handle,
+                  "refs": refs}
+        with self._snapshot_lock:
+            for key in [k for k, v in self._snapshots.items()
+                        if now - v["created_at"] > 600]:
+                del self._snapshots[key]
+            self._snapshots[snapshot_id] = record
+            self._latest_snapshot[record["sender"]] = snapshot_id
+        data = {"snapshot_id": snapshot_id,
+                "window": raw.get("window"),
+                "window_handle": window_handle,
+                "elements": page,
+                "ref_count": counter[0],
+                "nodes": raw.get("nodes", counter[0]),
+                "total_elements": len(filtered),
+                "all_elements": len(all_elements),
+                "returned": len(page),
+                "offset": offset, "limit": limit,
+                "next_offset": offset + len(page) if has_more else None,
+                "has_more": has_more,
+                "tree_truncated": bool(raw.get("truncated")),
+                "elements_truncated": has_more,
+                "truncated": bool(raw.get("truncated")) or has_more,
+                "created_at": now,
+                "expires_at": record["expires_at"],
+                "ref_ttl_seconds": SNAPSHOT_REF_TTL_SECONDS,
+                "note": "ref 번호는 %d초 유효합니다. elements는 %d~%d/"
+                        "%d개 구간입니다%s. 더 보려면 offset=%s 또는 "
+                        "name_contains/automation_id/control_type 필터를 "
+                        "쓰세요. 클릭은 ui_click_ref {ref}, 입력은 "
+                        "ui_type_ref {ref, text}."
+                        % (SNAPSHOT_REF_TTL_SECONDS,
+                           offset + 1 if page else 0,
+                           offset + len(page), len(filtered),
+                           " (필터 적용)" if (name_contains or filter_id
+                                               or filter_type) else "",
+                           offset + len(page) if has_more else "-")}
+        if include_tree:
+            data["tree"] = compact_tree
+        return data
+
+    def _reresolve_locator(self, record: dict, locator: dict):
+        """만료된 ref를 같은 창에서 유일하게 다시 찾으면 새 locator 반환."""
+        name = locator.get("name") or None
+        automation_id = locator.get("automation_id") or None
+        control_type = locator.get("control_type") or None
+        if not name and not automation_id:
+            return None
+        try:
+            raw = self.backend.tree_snapshot(
+                window_title=record.get("window_title"),
+                window_handle=record.get("window_handle"),
+                max_nodes=MAX_TREE_NODES, include_rect=True)
+        except Exception:
+            return None
+        matches = []
+        occurrence = {}
+        def walk(node):
+            if not isinstance(node, dict):
+                return
+            key = (_norm_ui_name(node.get("name")),
+                   node.get("automation_id") or "",
+                   node.get("control_type") or "")
+            nth = occurrence.get(key, 0)
+            occurrence[key] = nth + 1
+            if _ui_element_matches(
+                    node.get("name"), node.get("automation_id"),
+                    node.get("control_type"), want_name=name,
+                    want_automation_id=automation_id,
+                    want_control_type=control_type):
+                center = node.get("center")
+                if not center and isinstance(node.get("rect"),
+                                              (list, tuple)) \
+                        and len(node["rect"]) == 4:
+                    rect = node["rect"]
+                    center = [(int(rect[0]) + int(rect[2])) // 2,
+                              (int(rect[1]) + int(rect[3])) // 2]
+                matches.append({"name": node.get("name") or "",
+                                "automation_id":
+                                    node.get("automation_id") or "",
+                                "control_type":
+                                    node.get("control_type") or "",
+                                "nth": nth, "center": center,
+                                "rect": node.get("rect")})
+            for child in node.get("children") or []:
+                walk(child)
+        walk(raw.get("tree") or {})
+        wanted_nth = locator.get("nth", 0)
+        exact = [m for m in matches if m["nth"] == wanted_nth]
+        if len(matches) == 1:
+            return matches[0]
+        if len(exact) == 1 and len(matches) > 1:
+            # 같은 이름/ID/종류가 여럿이면 nth 위치가 같아도 화면이
+            # 바뀐 뒤 다른 요소일 수 있어 재해결하지 않는다.
+            return None
+        return None
+
+    def _resolve_ref(self, args: dict, sender: Optional[str]):
+        """(record, ref, locator, age) 또는 stale/not-found 예외."""
+        ref = _parse_ref(args.get("ref"))
+        sender_key = self._sender_key(sender)
+        snapshot_id = args.get("snapshot_id")
+        with self._snapshot_lock:
+            if snapshot_id:
+                record = self._snapshots.get(str(snapshot_id))
+            else:
+                latest = self._latest_snapshot.get(sender_key)
+                record = self._snapshots.get(latest) if latest else None
+            record = copy.deepcopy(record) if record else None
+        if record is None or record["sender"] != sender_key:
+            raise FSError(
+                "스냅샷을 찾을 수 없습니다. ui_snapshot 을 먼저 찍고 "
+                "그 ref 를 %d초 안에 쓰세요." % SNAPSHOT_REF_TTL_SECONDS,
+                "UI_REF_NOT_FOUND")
+        now = self.clock()
+        locator = record["refs"].get(ref)
+        if now > record["expires_at"]:
+            fresh = self._reresolve_locator(record, locator) \
+                if locator else None
+            if fresh is not None:
+                fresh = dict(fresh, re_resolved=True)
+                return record, ref, fresh, now - record["created_at"]
+            raise FSError(
+                "ref %d 가 만료됐고(스냅샷 %s, %d초 지남) 같은 요소를 "
+                "유일하게 다시 찾지 못했습니다. 옛 번호로 누르지 "
+                "않습니다. ui_snapshot 을 다시 찍으세요."
+                % (ref, record["snapshot_id"],
+                   int(now - record["created_at"])),
+                "UI_REF_STALE",
+                {"ref": ref, "snapshot_id": record["snapshot_id"],
+                 "window": record.get("window"),
+                 "window_handle": record.get("window_handle"),
+                 "element": {k: locator.get(k) for k in
+                             ("name", "automation_id", "control_type")}
+                 if locator else None,
+                 "hint": "ui_snapshot을 다시 찍어 새 ref를 쓰세요."})
+        if locator is None:
+            raise FSError(
+                "ref %d 가 이 스냅샷에 없습니다(ref 1~%d). "
+                "ui_snapshot 결과의 번호를 확인하세요."
+                % (ref, len(record["refs"])), "UI_REF_NOT_FOUND")
+        return record, ref, locator, now - record["created_at"]
+
+    def _execute_ref(self, command: str, args: dict,
+                     sender: Optional[str] = None,
+                     in_macro: bool = False) -> dict:
+        record, ref, locator, age = self._resolve_ref(args, sender)
+        self._check_expected_window(
+            args, actual_handle=record.get("window_handle"),
+            actual_title=record.get("window"))
+        element = {"name": locator.get("name"),
+                   "control_type": locator.get("control_type"),
+                   "automation_id": locator.get("automation_id")}
+        if in_macro and command == "ui_click_ref":
+            reason = _final_text_reason(locator.get("name")) \
+                or _final_text_reason(locator.get("automation_id"),
+                                      automation_id=True)
+            if reason:
+                raise FSError(
+                    "매크로 안 ref %d 클릭 거부: %s. 확정 동작은 매크로 "
+                    "뒤 단일 동사로 따로 실행하세요." % (ref, reason),
+                    "UI_MACRO_FINAL_ACTION_DENIED")
+        target = {"name": locator.get("name") or None,
+                  "automation_id": locator.get("automation_id") or None,
+                  "control_type": locator.get("control_type") or None,
+                  "window_title": record.get("window_title"),
+                  "window_handle": record.get("window_handle"),
+                  "nth": locator.get("nth", 0)}
+        try:
+            if command == "ui_type_ref":
+                text = args.get("text")
+                if not isinstance(text, str) or len(text) > MAX_TYPE_LEN:
+                    raise FSError("text 가 없거나 너무 깁니다(최대 %d자)."
+                                  % MAX_TYPE_LEN, "UNKNOWN_COMMAND")
+                if not target["name"] and not target["automation_id"]:
+                    raise FSError(
+                        "ref %d 요소는 이름/automation_id 가 없어 입력 "
+                        "대상으로 지정할 수 없습니다. ui_snapshot 으로 "
+                        "입력칸 ref 를 다시 확인하세요." % ref,
+                        "UI_TYPE_FAILED")
+                data = self.execute(
+                    "ui_type",
+                    dict(target, text=text,
+                         append=bool(args.get("append"))),
+                    sender=sender, _in_macro=in_macro)
+            elif target["name"] or target["automation_id"]:
+                data = self.execute("ui_click", target, sender=sender,
+                                    _in_macro=in_macro)
+            elif locator.get("center"):
+                center = locator["center"]
+                data = self.execute(
+                    "ui_click_at",
+                    {"x": int(center[0]), "y": int(center[1]),
+                     "relative_to": "screen",
+                     "window_handle": record.get("window_handle"),
+                     "window_title": record.get("window_title"),
+                     "label": "ref %d" % ref},
+                    sender=sender, _in_macro=in_macro)
+                data["method"] = "click_at_ref_center"
+            else:
+                raise FSError(
+                    "ref %d 요소는 이름/automation_id/좌표가 없어 클릭할 "
+                    "수 없습니다. screenshot + ui_click_at 을 쓰세요."
+                    % ref, "UI_CLICK_FAILED")
+        except FSError as exc:
+            if exc.code == "UI_ELEMENT_NOT_FOUND":
+                raise FSError(
+                    "%s (ref %d, 스냅샷 %s — 화면이 바뀌었으면 "
+                    "ui_snapshot 을 다시 찍으세요)"
+                    % (exc.message, ref, record["snapshot_id"]),
+                    exc.code)
+            raise
+        data = dict(data)
+        data.update({"ref": ref, "snapshot_id": record["snapshot_id"],
+                     "element": element,
+                     "ref_age_seconds": round(age, 3),
+                     "ref_re_resolved": bool(locator.get("re_resolved"))})
+        return data
+
+    # -- v1.32 verify / ui_macro ---------------------------------------
+    def _verify_once(self, args: dict, sender: Optional[str],
+                     macro_window: dict) -> tuple:
+        """(통과 여부, checks, observed). 요소 없음은 통과 아님으로."""
+        window = {}
+        for key in ("window_title", "window_handle"):
+            window[key] = args.get(key) or macro_window.get(key)
+        contains = args.get("text_contains") or args.get("contains")
+        not_contains = args.get("not_contains") or args.get("absent_text")
+        equals = args.get("equals")
+        if equals is None:
+            equals = args.get("text_equals")
+        checks = []
+        observed = ""
+        if args.get("ref") is not None or args.get("name") \
+                or args.get("automation_id"):
+            if args.get("ref") is not None:
+                record, ref, locator, _age = self._resolve_ref(args, sender)
+                read_args = {
+                    "name": locator.get("name") or None,
+                    "automation_id": locator.get("automation_id") or None,
+                    "control_type": locator.get("control_type") or None,
+                    "window_title": record.get("window_title"),
+                    "window_handle": record.get("window_handle"),
+                    "nth": locator.get("nth", 0)}
+                checks.append("ref %d 요소 존재" % ref)
+            else:
+                read_args = dict(
+                    window, name=args.get("name"),
+                    automation_id=args.get("automation_id"),
+                    control_type=args.get("control_type"),
+                    near_text=args.get("near_text"), nth=args.get("nth"))
+                checks.append("요소 존재: %s"
+                              % (args.get("name")
+                                 or args.get("automation_id")))
+            try:
+                data = self.execute("ui_read", read_args, sender=sender,
+                                    _in_macro=True)
+            except FSError as exc:
+                if exc.code == "UI_ELEMENT_NOT_FOUND":
+                    return False, checks, "(요소 없음)"
+                raise
+            observed = str(data.get("value") or "")
+            haystack = "%s\n%s" % (data.get("name") or "", observed)
+        else:
+            data = self.execute("ui_tree", dict(window), sender=sender,
+                                _in_macro=True)
+            texts = []
+
+            def collect(node):
+                if isinstance(node, dict):
+                    for key in ("name", "value"):
+                        if node.get(key):
+                            texts.append(str(node[key]))
+                    for child in node.get("children") or []:
+                        collect(child)
+
+            collect(data.get("tree") or {})
+            haystack = "\n".join(texts)
+            observed = haystack
+        ok = True
+        if contains:
+            checks.append("text_contains: %s" % contains)
+            ok = ok and str(contains).casefold() in haystack.casefold()
+        if not_contains:
+            checks.append("not_contains: %s" % not_contains)
+            ok = ok and str(not_contains).casefold() \
+                not in haystack.casefold()
+        if equals is not None:
+            checks.append("equals: %s" % equals)
+            # equals 는 입력값 대조라 대소문자까지 정확히 본다.
+            # 요소 지정 시에는 값만, 트리 모드에서는 노드 텍스트 정확 일치.
+            if args.get("ref") is not None or args.get("name") \
+                    or args.get("automation_id"):
+                ok = ok and observed == str(equals)
+            else:
+                ok = ok and str(equals) in haystack.split("\n")
+        return ok, checks, observed[:500]
+
+    def _execute_verify(self, args: dict, sender: Optional[str],
+                        timeout: float, macro_window: dict) -> dict:
+        """verify 조건이 맞을 때까지 timeout 안에서 다시 확인한다."""
+        deadline = self.clock() + timeout
+        attempts = 0
+        while True:
+            attempts += 1
+            ok, checks, observed = self._verify_once(
+                args, sender, macro_window)
+            if ok:
+                return {"verified": True, "checks": checks,
+                        "observed": observed, "attempts": attempts}
+            remaining = deadline - self.clock()
+            if remaining <= 0:
+                raise FSError(
+                    "verify 실패: %s. 관찰값: %s"
+                    % ("; ".join(checks), observed[:200] or "(없음)"),
+                    "VERIFY_FAILED")
+            self.sleep(min(0.5, remaining))
+
+    def _execute_macro(self, args: dict,
+                       sender: Optional[str] = None) -> dict:
+        spec = _normalize_macro_args(args)
+        execution_id = spec["execution_id"]
+        existing = self.macro_store.claim(
+            execution_id, self._sender_key(sender) or None, self.clock())
+        if existing is not None:
+            data = {"execution_id": execution_id, "ok": False,
+                    "duplicate": True,
+                    "previous_status": existing.get("status"),
+                    "previous_sender": existing.get("sender"),
+                    "previous_created_at": existing.get("created_at"),
+                    "previous_result": _strip_screenshot_path(
+                        existing.get("result"))}
+            raise MacroFailure(
+                "execution_id %s 는 이미 처리됐습니다(상태 %s). "
+                "다시 실행하지 않았습니다. 새 매크로는 새 "
+                "execution_id 를 주세요."
+                % (execution_id, existing.get("status")),
+                "DUPLICATE", data)
+        macro_window = {"window_title": spec["window_title"],
+                        "window_handle": spec["window_handle"],
+                        "expected_window_title":
+                            spec.get("expected_window_title"),
+                        "expected_window_handle":
+                            spec.get("expected_window_handle")}
+        started = self.clock()
+        deadline = started + spec["timeout_seconds"]
+        step_results = []
+        self.audit({"event": "macro_start", "execution_id": execution_id,
+                    "sender": sender, "steps": len(spec["steps"])})
+
+        def fail(index: int, command: str, code: Optional[str],
+                 message: str, duration_ms: int) -> MacroFailure:
+            step_results.append({
+                "index": index, "step_number": index + 1,
+                "command": command, "ok": False, "code": code,
+                "message": message, "duration_ms": duration_ms})
+            data = {"execution_id": execution_id, "ok": False,
+                    "duplicate": False, "status": "failed",
+                    "failed_step_index": index,
+                    "failed_step_number": index + 1,
+                    "failed_command": command,
+                    "code": code, "message": message,
+                    "completed_steps": index,
+                    "step_count": len(spec["steps"]),
+                    "steps": step_results,
+                    "duration_ms": int((self.clock() - started) * 1000)}
+            if spec["capture_on_failure"]:
+                # 캡처는 실패 시에만. 캡처 실패가 원래 원인을 가리지 않게.
+                shot_args = dict(macro_window)
+                if not shot_args["window_handle"] \
+                        and not shot_args["window_title"]:
+                    bound = self.bound_window(sender)
+                    if bound:
+                        shot_args["window_handle"] = bound["handle"]
+                try:
+                    shot = self.execute("screenshot", shot_args,
+                                        sender=sender, _in_macro=True)
+                    data["screenshot_path"] = shot.get("screenshot_path")
+                    data["capture"] = {
+                        "window": shot.get("window"),
+                        "width": shot.get("width"),
+                        "height": shot.get("height")}
+                except Exception as exc:
+                    data["capture_error"] = str(
+                        getattr(exc, "message", exc))
+            self.macro_store.finish(execution_id, "failed", data)
+            self.audit({"event": "macro_failed",
+                        "execution_id": execution_id, "sender": sender,
+                        "failed_step_index": index, "code": code})
+            return MacroFailure(
+                "매크로 %d/%d단계(%s) 실패: %s"
+                % (index + 1, len(spec["steps"]), command, message),
+                code, data)
+
+        for index, step in enumerate(spec["steps"]):
+            command = step["command"]
+            remaining = deadline - self.clock()
+            if remaining <= 0:
+                raise fail(index, command, "UI_MACRO_TIMEOUT",
+                           "전체 제한 시간 %g초를 넘겨 이 단계를 "
+                           "시작하지 않았습니다."
+                           % spec["timeout_seconds"], 0)
+            step_timeout = min(step["timeout_seconds"], remaining)
+            step_started = self.clock()
+            try:
+                if command == "verify":
+                    data = self._execute_verify(
+                        step["args"], sender, step_timeout, macro_window)
+                else:
+                    step_args = dict(step["args"])
+                    if command in self.BOUND_WINDOW_VERBS \
+                            or command == "ui_window_select":
+                        for key in ("window_title", "window_handle",
+                                    "expected_window_title",
+                                    "expected_window_handle"):
+                            if not step_args.get(key) \
+                                    and macro_window.get(key):
+                                step_args[key] = macro_window[key]
+                    if command == "ui_click" \
+                            and not step_args.get("name") \
+                            and step_args.get("automation_id"):
+                        # automation_id만으로 찾은 실제 이름으로 확정
+                        # 동작 검사를 실행 직전에 수행한다(v1.33).
+                        found = self.execute(
+                            "ui_read",
+                            {k: step_args.get(k) for k in (
+                                "automation_id", "control_type",
+                                "window_title", "window_handle",
+                                "expected_window_title",
+                                "expected_window_handle",
+                                "near_text", "nth")},
+                            sender=sender, _in_macro=True)
+                        reason = _final_text_reason(found.get("name"))
+                        if reason:
+                            raise FSError(
+                                "매크로 안 automation_id 클릭 거부: %s. "
+                                "확정 동작은 매크로 뒤 단일 동사로 따로 "
+                                "실행하세요." % reason,
+                                "UI_MACRO_FINAL_ACTION_DENIED")
+                    data = self.execute(command, step_args, sender=sender,
+                                        _in_macro=True)
+            except FSError as exc:
+                raise fail(index, command, exc.code, exc.message,
+                           int((self.clock() - step_started) * 1000))
+            except Exception as exc:  # 단계 오류도 단계/원인으로 반환
+                raise fail(index, command, None, "실행 중 오류: %s" % exc,
+                           int((self.clock() - step_started) * 1000))
+            duration = self.clock() - step_started
+            if duration > step["timeout_seconds"] \
+                    or self.clock() > deadline:
+                # 동기 UIA 호출은 중간에 끊을 수 없어, 제한을 넘겨
+                # 끝난 단계는 반영됐을 수 있음을 그대로 알린다.
+                raise fail(
+                    index, command, "UI_MACRO_TIMEOUT",
+                    "단계가 제한 시간(단계 %g초/전체 %g초)을 넘겨 "
+                    "끝났습니다(%.1f초). 동작은 이미 반영됐을 수 "
+                    "있으니 화면을 확인하세요."
+                    % (step["timeout_seconds"], spec["timeout_seconds"],
+                       duration), int(duration * 1000))
+            step_results.append({
+                "index": index, "step_number": index + 1,
+                "command": command, "ok": True,
+                "label": step.get("label"),
+                "duration_ms": int(duration * 1000),
+                "data": _summarize_step_data(data)})
+        result = {"execution_id": execution_id, "ok": True,
+                  "duplicate": False, "status": "completed",
+                  "verified": True,
+                  "verify": step_results[-1]["data"],
+                  "completed_steps": len(spec["steps"]),
+                  "step_count": len(spec["steps"]),
+                  "steps": step_results,
+                  "duration_ms": int((self.clock() - started) * 1000)}
+        if self.macro_store.storage_error:
+            result["macro_store_error"] = self.macro_store.storage_error
+        self.macro_store.finish(execution_id, "completed", result)
+        self.audit({"event": "macro_completed",
+                    "execution_id": execution_id, "sender": sender,
+                    "steps": len(spec["steps"])})
+        return result
 
     def _run_program(self, args: dict) -> dict:
         """실행 전 열린 창·탭 확인 — 이미 있으면 재사용, 중복 실행 금지.
@@ -2303,14 +4180,148 @@ class ActionExecutor:
                                           append=bool(args.get("append")))
         elif command == "run_program":
             data = self._run_program(args)
+        elif command == "open_chrome":
+            # 프로필 이름(yo/2)·이메일로 크롬 새 창을 바로 연다 (v1.30).
+            # run_program 재사용 로직을 타면 다른 프로필 탭을 재사용할 수
+            # 있어 runner 를 직접 부른다. side 를 주면 창 위치·크기도
+            # 인자로 주고, 실제 배치는 ui_window_snap 으로 확정한다.
+            argv, profile = _chrome_launch_args(
+                args.get("profile"), url=args.get("url"),
+                side=args.get("side") or args.get("window"))
+            try:
+                before_handles = {int(w.get("handle") or 0)
+                                  for w in self.backend.windows()}
+            except Exception:
+                before_handles = set()
+            data = self.runner.run_program("chrome.exe", argv)
+            # 새로 열린 창이 하나면 보낸 사람 창으로 자동 고정한다(v1.33).
+            # 여럿이거나 못 찾으면 임의로 고르지 않고 후보를 돌려준다.
+            auto_bound = None
+            candidates = []
+            deadline = self.clock() + 5
+            while True:
+                try:
+                    wins = self.backend.windows()
+                except Exception:
+                    wins = []
+                candidates = [
+                    w for w in wins
+                    if int(w.get("handle") or 0) not in before_handles
+                    and _norm_program(w.get("process_name") or "")
+                    in ("chrome.exe", "chrome", "")]
+                # process_name을 모르는 백엔드에서는 새 창 자체를 후보로
+                if not candidates:
+                    candidates = [
+                        w for w in wins
+                        if int(w.get("handle") or 0) not in before_handles]
+                if candidates or self.clock() >= deadline:
+                    break
+                self.sleep(0.25)
+            if len(candidates) == 1:
+                hit = candidates[0]
+                auto_bound = {"handle": int(hit["handle"]),
+                              "title": hit.get("title")}
+                key = self._sender_key(sender) or "unknown"
+                with self._bound_lock:
+                    self._bound_windows[key] = auto_bound
+            data.update({
+                "window_handle": auto_bound["handle"] if auto_bound else None,
+                "window_title": auto_bound["title"] if auto_bound else None,
+                "bound_window": auto_bound,
+                "auto_bound": bool(auto_bound),
+                "window_candidates": [
+                    {"handle": w.get("handle"), "title": w.get("title")}
+                    for w in candidates[:10]],
+                "profile": profile["name"] or profile["directory"],
+                "profile_directory": profile["directory"],
+                "url": args.get("url"),
+                "side": (str(args.get("side") or args.get("window"))
+                         .strip().lower()
+                         if (args.get("side") or args.get("window"))
+                         else None),
+                "message": ("크롬 %s 프로필 새 창을 열고 내 창으로 "
+                            "고정했습니다(handle %s)."
+                            % (profile["name"] or profile["directory"],
+                               auto_bound["handle"]))
+                           if auto_bound else
+                           ("크롬 %s 프로필 새 창을 열었습니다. 새 창을 "
+                            "하나로 확정하지 못해 자동 고정하지 않았습니다. "
+                            "ui_windows 로 handle 을 확인해 "
+                            "ui_window_select 로 고정하세요."
+                            % (profile["name"] or profile["directory"])),
+            })
+        elif command == "ui_window_snap":
+            side = str(args.get("side") or "").strip().lower()
+            if side not in WINDOW_SNAP_SIDES:
+                raise FSError("side 는 left/right/maximize 중 하나여야 "
+                              "합니다: %s" % side, "UNKNOWN_COMMAND")
+            if not args.get("window_title") and not args.get("window_handle"):
+                raise FSError("window_title 또는 window_handle 이 "
+                              "필요합니다 (ui_windows 로 확인).",
+                              "UNKNOWN_COMMAND")
+            data = self.backend.snap_window(
+                side, window_title=args.get("window_title"),
+                window_handle=args.get("window_handle"))
+        elif command == "ui_window_select":
+            # 내 창 고정 (v1.31): 이후 창 지정 없는 UI 명령은 이 창으로.
+            if not args.get("window_title") and not args.get("window_handle"):
+                raise FSError("window_title 또는 window_handle 이 "
+                              "필요합니다 (ui_windows 로 확인).",
+                              "UNKNOWN_COMMAND")
+            wins = self.backend.windows()
+            if args.get("window_handle"):
+                hit = next((w for w in wins if int(w.get("handle") or 0)
+                            == int(args["window_handle"])), None)
+                if hit is None:
+                    raise FSError("창을 찾을 수 없습니다: %s"
+                                  % args["window_handle"],
+                                  "UI_ELEMENT_NOT_FOUND")
+            else:
+                hit = _resolve_window_title(wins, args["window_title"])
+                if hit is None:
+                    raise FSError("창을 찾을 수 없습니다: %s"
+                                  % args["window_title"],
+                                  "UI_ELEMENT_NOT_FOUND")
+            key = self._sender_key(sender) or "unknown"
+            bound = {"handle": int(hit["handle"]),
+                     "title": hit.get("title")}
+            with self._bound_lock:
+                also = sorted(k for k, v in self._bound_windows.items()
+                              if k != key
+                              and v.get("handle") == bound["handle"])
+                self._bound_windows[key] = bound
+            data = {"selected_by": key, "bound_window": bound,
+                    "also_selected_by": also,
+                    "note": "이후 창 지정 없는 UI 명령은 이 창으로 "
+                            "갑니다. 바꾸려면 ui_window_select 를 다시, "
+                            "풀려면 ui_window_release 를 보내세요."}
+        elif command == "ui_window_release":
+            key = self._sender_key(sender) or "unknown"
+            with self._bound_lock:
+                released = self._bound_windows.pop(key, None)
+            data = {"released_by": key, "released_window": released}
+        elif command == "ui_window_move":
+            data = self.backend.move_window(**_window_move_args(args))
         elif command == "ui_windows":
             wins = self.backend.windows()
-            data = {"windows": wins, "count": len(wins)}
+            with self._bound_lock:
+                bindings = {k: dict(v)
+                            for k, v in self._bound_windows.items()}
+            for w in wins:
+                w["selected_by"] = sorted(
+                    k for k, v in bindings.items()
+                    if v.get("handle") == w.get("handle"))
+            data = {"windows": wins, "count": len(wins),
+                    "bound_windows": bindings,
+                    "my_bound_window": bindings.get(
+                        self._sender_key(sender))}
         elif command == "ui_tree":
             data = self.backend.tree_snapshot(
                 window_title=args.get("window_title"),
                 window_handle=args.get("window_handle"),
                 max_nodes=min(int(args.get("max_nodes") or MAX_TREE_NODES), MAX_TREE_NODES))
+        elif command == "ui_snapshot":
+            data = self._execute_snapshot(args, sender)
         elif command == "ui_read":
             data = self.backend.read(**_target(args))
         elif command == "ui_click":
@@ -2318,7 +4329,7 @@ class ActionExecutor:
         elif command == "ui_click_at":
             click_args = _click_at_args(args)
             if click_args["relative_to"] == "screen":
-                # 화면 좌표는 클릭 전에 마커를 먼저 띄워 Owner 이
+                # 화면 좌표는 클릭 전에 마커를 먼저 띄워 Owner 가
                 # 어디를 누르는지 볼 수 있게 한다.
                 self.virtual_mouse.show(
                     sender, click_args["x"], click_args["y"],
@@ -2482,6 +4493,24 @@ def approval_detail(command: str, args: dict) -> str:
         argv = args.get("args") or []
         return "실행: %s %s" % (args.get("program") or "?",
                                " ".join(str(a) for a in argv)[:200])
+    if command == "open_chrome":
+        return "크롬 열기: %s 프로필 %s %s" % (
+            args.get("profile") or "?", args.get("url") or "",
+            args.get("side") or args.get("window") or "")
+    if command == "ui_window_snap":
+        return "창 배치: %s (%s 창)" % (
+            args.get("side") or "?",
+            args.get("window_title") or args.get("window_handle") or "?")
+    if command == "ui_window_select":
+        return "내 창 고정: %s" % (
+            args.get("window_title") or args.get("window_handle") or "?")
+    if command == "ui_window_release":
+        return "내 창 고정 해제"
+    if command == "ui_window_move":
+        return "창 배열 변경: %s 창 (x=%s y=%s %sx%s %s)" % (
+            args.get("window_title") or args.get("window_handle") or "?",
+            args.get("x"), args.get("y"), args.get("width"),
+            args.get("height"), args.get("zorder") or "unchanged")
     if command == "ui_click":
         return "클릭: %s (%s 창)" % (args.get("name") or args.get("automation_id") or "?",
                                      args.get("window_title") or "활성")
@@ -2519,6 +4548,41 @@ def approval_detail(command: str, args: dict) -> str:
             args.get("window_title") or "활성")
     if command == "screenshot":
         return "화면 캡처: %s 창" % (args.get("window_title") or "활성")
+    if command == "ui_snapshot":
+        return "화면 구조+ref 번호 읽기: %s 창" % (
+            args.get("window_title") or args.get("window_handle") or "활성")
+    if command == "ui_click_ref":
+        return "ref %s 클릭 (스냅샷 %s)" % (
+            args.get("ref"), args.get("snapshot_id") or "최신")
+    if command == "ui_type_ref":
+        text = str(args.get("text") or "")
+        return "ref %s 에 %d자 입력 (%s…)" % (
+            args.get("ref"), len(text), text[:40].replace("\n", " "))
+    if command == "ui_macro":
+        steps = args.get("steps") if isinstance(args.get("steps"), list) \
+            else []
+        parts = []
+        for i, step in enumerate(steps[:MACRO_MAX_STEPS]):
+            if not isinstance(step, dict):
+                parts.append("%d.?" % (i + 1))
+                continue
+            cmd = step.get("command") or step.get("verb") or (
+                "verify" if isinstance(step.get("verify"), dict) else "?")
+            sargs = step.get("args") if isinstance(step.get("args"), dict) \
+                else step
+            target = (sargs.get("name") or step.get("label")
+                      or sargs.get("label") or sargs.get("target_label")
+                      or (("ref %s" % sargs.get("ref"))
+                          if sargs.get("ref") is not None else None)
+                      or sargs.get("key") or sargs.get("title_contains")
+                      or sargs.get("text_contains") or "")
+            parts.append("%d.%s%s" % (i + 1, cmd,
+                                      ("(%s)" % str(target)[:40])
+                                      if target else ""))
+        return "매크로 %d단계 (execution_id %s%s): %s" % (
+            len(steps), args.get("execution_id") or "?",
+            ", 실패 시 캡처" if args.get("capture_on_failure") else "",
+            " → ".join(parts)[:600])
     if command == "ui_tabs":
         query = args.get("title_contains") or args.get("title")
         url = args.get("url_contains") or args.get("url")

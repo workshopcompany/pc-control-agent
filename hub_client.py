@@ -134,6 +134,10 @@ class HubClient:
     def pc_status(self) -> dict:
         return self._json("GET", "/v1/pc/status")
 
+    def pc_access_state(self) -> dict:
+        """폰 허용 상태 (v1.26). {"locked": bool, "allowed": [handle...]}"""
+        return self._json("GET", "/v1/pc/access/state")
+
     # -- 엔드포인트 ------------------------------------------------------
     def handles(self) -> list[dict]:
         payload = self._json("GET", "/v1/handles")
@@ -272,19 +276,47 @@ class CommandExtractor:
 
         anchored = envelope.anchor_ok(self.handle)
         for payload in payloads:
-            is_command = payload.get("type") == COMMAND_TYPE or (
-                COMMAND_TYPE in json.dumps(payload, ensure_ascii=False))
-            if not is_command:
+            payload_type = str(payload.get("type") or "")
+            looks = payload_type.startswith("pc.") or bool(
+                payload.get("command") or payload.get("action")
+                or payload.get("request_id"))
+            if not looks:
                 continue
             if not anchored:
                 ignored.append({"reason": "ignored_unanchored", "request_id": payload.get("request_id"),
                                 "detail": "%s 멘션 없이 명령 블록이 왔습니다." % self.handle})
                 continue
+            if payload_type != COMMAND_TYPE:
+                ignored.append({
+                    "reason": "malformed_command",
+                    "request_id": payload.get("request_id"),
+                    "detail": "명령 형식이 틀렸습니다: type은 pc.command여야 "
+                              "합니다(받은 type=%s). action이 아니라 "
+                              "command 필드에 동사를 넣으세요. 예: "
+                              "{\"type\":\"pc.command\",\"request_id\":"
+                              "\"...\",\"command\":\"ui_windows\","
+                              "\"args\":{},\"expires_at\":...}"
+                              % (payload_type or "(없음)")})
+                continue
+            if not payload.get("command") or not payload.get("request_id"):
+                missing = [k for k in ("request_id", "command")
+                           if not payload.get(k)]
+                hint = (" action이 아니라 command 필드에 동사를 넣으세요."
+                        if payload.get("action") else "")
+                ignored.append({
+                    "reason": "malformed_command",
+                    "request_id": payload.get("request_id"),
+                    "detail": "구조화 명령에 필수 필드가 없습니다: %s.%s"
+                              % (", ".join(missing), hint)})
+                continue
             accepted.append(payload)
 
         if not accepted and not ignored and anchored and _looks_like_command(envelope.body):
             ignored.append({"reason": "malformed_command", "request_id": None,
-                            "detail": "pc.command 라고 적혀 있지만 JSON 으로 해석하지 못했습니다."})
+                            "detail": "명령처럼 보이지만 JSON으로 해석하지 "
+                                      "못했습니다. @pc 멘션과 ```json 코드블록 "
+                                      "안에 {\"type\":\"pc.command\",...} "
+                                      "형식으로 보내세요."})
         return accepted, ignored
 
 
@@ -352,6 +384,7 @@ class CommandProcessor:
         approval_timeout_seconds: int = 180,
         approval_channel: str = "pc",
         clock: Callable[[], float] = time.time,
+        access_gate: Any = None,
     ):
         self.validator = validator
         self.fs = fs
@@ -362,10 +395,22 @@ class CommandProcessor:
         self.approval_timeout_seconds = approval_timeout_seconds
         self.approval_channel = approval_channel
         self.clock = clock
+        # 폰 허용 게이트 (v1.26): 허용 안 된 AI 명령은 검사 전에 거부.
+        # 거부 결과는 registry 에 남기지 않아 허용 후 같은 request_id 재시도가 된다.
+        self.access_gate = access_gate
 
     def handle(self, payload: dict, server_sender: str) -> dict:
         started = self.clock()
         request = CommandRequest.from_payload(payload, server_sender)
+        if self.access_gate is not None and not self.access_gate.is_allowed(server_sender):
+            result = build_result(
+                request.request_id, "denied", "PC_LOCKED",
+                "PC 잠금 상태예요. Owner가 폰 허브 페이지에서 접속을 "
+                "허용해야 명령할 수 있어요.")
+            self.audit({"event": "pc_locked_denied",
+                        "request_id": request.request_id,
+                        "sender": request.sender, "command": request.command})
+            return result
         evaluation = self.validator.evaluate(request, payload_type=str(payload.get("type") or ""))
         result = self._from_evaluation(request, evaluation, started)
         self.audit({
@@ -441,7 +486,10 @@ class CommandProcessor:
             else:
                 data = self.fs.execute(request.command, request.args)
         except FSError as exc:
-            result = build_result(request.request_id, "failed", exc.code, exc.message)
+            # ui_macro 실패처럼 단계/원인/캡처 경로를 data 로 실어 보낸다.
+            result = build_result(request.request_id, "failed", exc.code,
+                                  exc.message,
+                                  getattr(exc, "data", None) or None)
             self.registry.remember(request.request_id, result, self.clock(),
                                        sender=request.sender,
                                        expires_at=request.expires_at)
@@ -486,6 +534,22 @@ def _ok_message(request: CommandRequest, data: dict) -> str:
         if data.get("reused"):
             return data.get("message") or "이미 실행 중이라 재사용했습니다"
         return "프로그램 실행: %s (pid %s)" % (data.get("program"), data.get("pid"))
+    if request.command == "open_chrome":
+        return "크롬 %s 프로필 열림 (pid %s)" % (data.get("profile"),
+                                                 data.get("pid"))
+    if request.command == "ui_window_select":
+        bound = data.get("bound_window") or {}
+        return "내 창 고정: %s (handle %s)" % (bound.get("title"),
+                                              bound.get("handle"))
+    if request.command == "ui_window_release":
+        return "내 창 고정 해제"
+    if request.command == "ui_window_move":
+        return "창 배열 변경%s: %s" % (
+            "" if data.get("verified") else " (미확인)", data.get("window"))
+    if request.command == "ui_window_snap":
+        return "창 %s 배치%s: %s" % (
+            data.get("side"), "" if data.get("verified") else " (미확인)",
+            data.get("window"))
     if request.command == "ui_click":
         return "클릭: %s" % data.get("clicked")
     if request.command == "ui_click_at":
@@ -532,6 +596,21 @@ def _ok_message(request: CommandRequest, data: dict) -> str:
         return "스크롤: %s %s칸" % (names.get(data.get("direction"),
                                               data.get("direction")),
                                    data.get("amount"))
+    if request.command == "ui_snapshot":
+        return "스냅샷 읽음: %s (ref %d개, %d초 유효)" % (
+            data.get("window"), data.get("ref_count", 0),
+            data.get("ref_ttl_seconds", 90))
+    if request.command == "ui_click_ref":
+        element = data.get("element") or {}
+        return "ref %s 클릭: %s" % (data.get("ref"),
+                                     element.get("name") or "?")
+    if request.command == "ui_type_ref":
+        return "ref %s 에 %d자 입력" % (data.get("ref"),
+                                         data.get("length", 0))
+    if request.command == "ui_macro":
+        return "매크로 완료: %d/%d단계, verify 통과 (execution_id %s)" % (
+            data.get("completed_steps", 0), data.get("step_count", 0),
+            data.get("execution_id"))
     return "완료"
 
 
@@ -669,6 +748,21 @@ class Poller:
                                        message_id=envelope.message_id))
             self.audit({"event": "ignored", "sender": envelope.sender,
                         "message_id": envelope.message_id, **item})
+            if item.get("reason") == "malformed_command" and self.reply:
+                # 형식이 틀린 명령을 조용히 버리지 않고 즉시 오류를
+                # 돌려준다(v1.33). 실행은 하지 않는다.
+                result = build_result(
+                    str(item.get("request_id") or ""), "failed",
+                    "UNKNOWN_COMMAND", str(item.get("detail") or
+                                           "명령 형식이 틀렸습니다."))
+                report.results.append(result)
+                try:
+                    self._send_result(envelope, reply_channel, result)
+                except HubError as exc:
+                    report.errors.append("reply: " + exc.message)
+                    self.audit({"event": "reply_failed",
+                                "request_id": result.get("request_id"),
+                                "error": exc.message})
         for payload in accepted:
             try:
                 result = self.processor.handle(payload, envelope.sender)

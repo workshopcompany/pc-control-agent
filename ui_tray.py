@@ -38,6 +38,11 @@ REVERSIBILITY_TEXT = {
     "move_file": "되돌릴 수 있음 (백업 보관)",
     "delete_file": "되돌릴 수 없음 (휴지통 이동)",
     "run_program": "되돌릴 수 없음 (프로그램 부작용 등급 확인)",
+    "open_chrome": "되돌릴 수 있음 (창 닫으면 됨)",
+    "ui_window_snap": "되돌릴 수 있음 (창 위치 다시 조정)",
+    "ui_window_select": "변경 없음 (내 창 고정만)",
+    "ui_window_release": "변경 없음 (고정 해제만)",
+    "ui_window_move": "되돌릴 수 있음 (창 배열 다시 조정)",
     "ui_click": "되돌릴 수 없음 (화면 조작)",
     "ui_click_at": "되돌릴 수 없음 (좌표 클릭)",
     "ui_scroll_at": "되돌릴 수 있음 (반대 방향 휠 스크롤)",
@@ -46,6 +51,10 @@ REVERSIBILITY_TEXT = {
     "ui_scroll": "되돌릴 수 있음 (반대 방향 스크롤)",
     "ui_tabs": "되돌릴 수 있음 (다른 탭 다시 선택)",
     "screenshot": "변경 없음 (화면 캡처)",
+    "ui_snapshot": "변경 없음 (화면 구조+ref 읽기)",
+    "ui_click_ref": "되돌릴 수 없음 (ref 번호 클릭)",
+    "ui_type_ref": "되돌릴 수 없음 (ref 번호 입력)",
+    "ui_macro": "되돌릴 수 없음 (여러 단계 화면 조작, 확정 동작 제외)",
 }
 
 #: 무엇을 하는지 사람 말로
@@ -58,6 +67,11 @@ ACTION_TEXT = {
     "move_file": "파일 이동",
     "delete_file": "파일 삭제",
     "run_program": "프로그램 실행",
+    "open_chrome": "크롬 프로필 열기",
+    "ui_window_snap": "창 절반 배치",
+    "ui_window_select": "내 창 고정",
+    "ui_window_release": "내 창 고정 해제",
+    "ui_window_move": "창 배열 변경",
     "ui_tree": "화면 구조 읽기",
     "ui_click": "화면 클릭",
     "ui_click_at": "좌표 클릭",
@@ -69,6 +83,10 @@ ACTION_TEXT = {
     "ui_scroll": "창 스크롤",
     "ui_tabs": "브라우저 탭 목록·선택",
     "screenshot": "화면 캡처",
+    "ui_snapshot": "화면 스냅샷(ref 번호)",
+    "ui_click_ref": "ref 번호 클릭",
+    "ui_type_ref": "ref 번호 입력",
+    "ui_macro": "매크로 실행",
 }
 
 

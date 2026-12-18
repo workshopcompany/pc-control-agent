@@ -29,7 +29,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable, Iterable, Optional
 
-AGENT_VERSION = "0.2.20-v1.25"
+AGENT_VERSION = "0.2.28-v1.33"
 
 #: 허브 규격 v2 §5 의 오류 코드 11종 + 하드링크 차단 확장 1종.
 #: `HARDLINK_DENIED` 는 키링 독립 검증(#244) 권고로 추가했다(규격 v3 반영 요청).
@@ -53,16 +53,28 @@ ERROR_CODES = {
     "PROGRAM_LAUNCH_FAILED": "프로그램 실행 실패",
     "UI_ELEMENT_NOT_FOUND": "UI 요소를 찾을 수 없음",
     "UI_UNAVAILABLE": "UIA 사용 불가(윈도우 아님/pywinauto 없음)",
-    "UI_TYPE_FAILED": "입력 실패(화면 잠김/값 설정 미지원)",
-    "UI_CLICK_FAILED": "클릭 실패(InvokePattern 미지원/화면 잠김)",
-    "UI_SCROLL_FAILED": "스크롤 실패(ScrollPattern 미지원/화면 잠김)",
-    "UI_SCREENSHOT_FAILED": "캡처 실패(창 없음/화면 잠김)",
+    "UI_TYPE_FAILED": "입력 실패",
+    "UI_TYPE_NO_PATTERN": "입력 요소가 ValuePattern 값 설정을 지원하지 않음",
+    "UI_CLICK_FAILED": "클릭 실패",
+    "UI_CLICK_NO_PATTERN": "요소는 찾았지만 Invoke/Expand/Selection 패턴 미지원",
+    "UI_ELEMENT_AMBIGUOUS": "조건에 맞는 UI 요소가 둘 이상이라 임의 선택 거부",
+    "UI_WINDOW_MISMATCH": "기대한 창과 실제 대상 창이 달라 실행 거부",
+    "UI_SCROLL_FAILED": "스크롤 실패",
+    "UI_SCREENSHOT_FAILED": "캡처 실패(창 없음/검은 화면 등)",
     "UI_TAB_NOT_FOUND": "조건에 맞는 브라우저 탭 없음",
     "UI_TAB_AMBIGUOUS": "조건에 맞는 탭이 둘 이상(index 로 지정 필요)",
-    "UI_TAB_SELECT_FAILED": "탭 선택 실패(SelectionItemPattern 미지원/화면 잠김)",
+    "UI_TAB_SELECT_FAILED": "탭 선택 실패",
     # v1.5 확장: 파일 변경
     "WRITE_DISABLED": "설정에서 파일 변경 허용이 꺼져 있음",
     "RACE_DETECTED": "검사~실행 사이 파일이 바뀌어 안전하게 중단(경합)",
+    # v1.26 폰 허용 잠금
+    "PC_LOCKED": "PC 잠금 상태 — Owner가 폰에서 허용해야 함",
+    # v1.32 확장: ui_macro / ui_snapshot ref
+    "UI_MACRO_TIMEOUT": "매크로 전체/단계 제한 시간 초과",
+    "UI_MACRO_FINAL_ACTION_DENIED":
+        "매크로 안 전송·게시·삭제·결제 등 확정 동작 거부(단일 동사로 따로)",
+    "UI_REF_STALE": "스냅샷 ref 만료(90초)이며 같은 요소 재해결도 실패 — ui_snapshot 을 다시 찍어야 함",
+    "UI_REF_NOT_FOUND": "스냅샷/ ref 번호를 찾을 수 없음",
 }
 
 
@@ -500,6 +512,19 @@ V0_VERBS: dict[str, VerbSpec] = {
 #: move/delete 은 아직 미구현 — UNKNOWN_COMMAND 로 거부된다.
 V1_VERBS: dict[str, VerbSpec] = {
     "run_program": VerbSpec("run_program", GRADE_APPROVE, needs_path=False),
+    # 크롬 프로필 이름으로 바로 열기 + 창 절반 배치 (Owner 2026-12-16:
+    # 모찌·뭉치가 직접 컨트롤을 어려워해서 프로그램 수정 지시).
+    "open_chrome": VerbSpec("open_chrome", GRADE_APPROVE, needs_path=False),
+    "ui_window_snap": VerbSpec("ui_window_snap", GRADE_APPROVE,
+                               needs_path=False),
+    # 에이전트별 창 고정/해제 + 창 배열 변경 (v1.31, Owner #4432).
+    # 고정/해제는 화면을 안 바꾸므로 자동, 이동/앞뒤는 화면 조작이라 승인.
+    "ui_window_select": VerbSpec("ui_window_select", GRADE_AUTO,
+                                 needs_path=False),
+    "ui_window_release": VerbSpec("ui_window_release", GRADE_AUTO,
+                                  needs_path=False),
+    "ui_window_move": VerbSpec("ui_window_move", GRADE_APPROVE,
+                               needs_path=False),
     "ui_windows": VerbSpec("ui_windows", GRADE_AUTO, needs_path=False),
     "ui_tree": VerbSpec("ui_tree", GRADE_AUTO, needs_path=False),
     "ui_read": VerbSpec("ui_read", GRADE_AUTO, needs_path=False),
@@ -533,6 +558,17 @@ V1_VERBS: dict[str, VerbSpec] = {
     # 승인 등급, 원본 .bak 백업으로 되돌리기 가능.
     "write_file": VerbSpec("write_file", GRADE_APPROVE, needs_path=True,
                            reversible="backup"),
+    # v1.32: 스냅샷 ref + 매크로 (2026-12-17 결정).
+    # ui_snapshot 은 ui_tree 와 같은 읽기라 자동, ref 클릭/입력은
+    # ui_click/ui_type 과 같은 승인 등급. ui_macro 는 여러 조작을
+    # 한 번의 승인으로 묶되 전송·게시·삭제·결제 확정 동작은 안에서
+    # 거부한다(확정 동작은 단일 동사로 따로 승인받아 실행).
+    "ui_snapshot": VerbSpec("ui_snapshot", GRADE_AUTO, needs_path=False),
+    "ui_click_ref": VerbSpec("ui_click_ref", GRADE_APPROVE,
+                             needs_path=False),
+    "ui_type_ref": VerbSpec("ui_type_ref", GRADE_APPROVE,
+                            needs_path=False),
+    "ui_macro": VerbSpec("ui_macro", GRADE_APPROVE, needs_path=False),
 }
 
 #: v1 활성 동사 집합 = v0 읽기 + v1
@@ -831,12 +867,20 @@ class CommandValidator:
 
         # 1. type
         if payload_type != "pc.command":
-            return self._deny(req, steps, 1, "type", "INJECTION_SUSPECTED",
-                              "pc.command 형식이 아닙니다. 실행하지 않습니다.")
+            return self._deny(
+                req, steps, 1, "type", "UNKNOWN_COMMAND",
+                "명령 형식이 틀렸습니다: type 은 pc.command 여야 합니다"
+                "(받은 type=%s). 예: {\"type\":\"pc.command\","
+                "\"request_id\":\"...\",\"command\":\"ui_windows\","
+                "\"args\":{},\"expires_at\":...}" % (payload_type or "(없음)"))
         missing = req.missing_fields()
         if missing:
+            hint = ""
+            if "command" in missing and req.raw.get("action"):
+                hint = " action 이 아니라 command 필드에 동사를 넣으세요."
             return self._deny(req, steps, 1, "type", "UNKNOWN_COMMAND",
-                              "구조화 명령에 필수 필드가 없습니다: " + ", ".join(missing))
+                              "구조화 명령에 필수 필드가 없습니다: "
+                              + ", ".join(missing) + "." + hint)
         self._step(steps, 1, "type", True, detail="pc.command")
 
         # 2. 서버 발신자 (본문 from 은 쓰지 않는다)

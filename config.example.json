@@ -15,7 +15,10 @@
     "@main-muse",
     "@pickle",
     "@keyring",
-    "@boo"
+    "@boo",
+    "@mongshil",
+    "@mochi",
+    "@mungchi"
   ],
   "allowed_programs": [],
   "blocked_names": [
@@ -73,5 +76,7 @@
   "allow_file_write": false,
   "keep_display_on": true,
   "command_channel": "direct",
-  "direct_wait_seconds": 15
+  "direct_wait_seconds": 15,
+  "autostart": true,
+  "require_phone_unlock": true
 }
