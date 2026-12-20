@@ -22,6 +22,7 @@ import time
 from typing import Any, Optional
 
 from access_gate import AccessGate
+from browser_bridge import BrowserBridge, load_or_create_token
 from fs_readonly import FSError, ReadOnlyFS, ReadOnlyLimits
 from direct_client import DirectRunner
 from hub_client import CommandProcessor, HubClient, HubError, Poller
@@ -75,6 +76,9 @@ DEFAULTS: dict[str, Any] = {
     "state": {"dir": "state", "request_retention_hours": 24},
     "ui": {"tray": True, "floating_badge": True},
     "startup_full_rescan": True,
+    # v1.34 브라우저 확장 브리지: 로컬 전용 포트로 확장이 붙는다.
+    # 확장을 설치하지 않은 프로필은 연결되지 않으므로 켜 둬도 ui_* 에 영향 없음.
+    "browser_bridge": {"enabled": True, "port": 18767},
 }
 
 
@@ -191,12 +195,32 @@ def build_agent(config: dict, *, ui_enabled: bool = True,
         gate = AccessGate(HubClient(config["hub_url"], token, handle),
                           audit=lambda e: audit.write(e))
 
+    # v1.34 브라우저 확장 브리지 기동 (실패해도 ui_* 경로는 계속 동작).
+    # 페어링 토큰은 state/browser_bridge_token.txt 에만 저장하고,
+    # Owner가 확장 팝업에 한 번 붙여넣는다. 값은 로그에 남기지 않는다.
+    browser_bridge = None
+    bridge_config = config.get("browser_bridge") or {}
+    if bridge_config.get("enabled", True):
+        try:
+            bridge_token = load_or_create_token(
+                os.path.join(state_dir, "browser_bridge_token.txt"))
+            browser_bridge = BrowserBridge(
+                port=int(bridge_config.get("port") or 18767),
+                token=bridge_token,
+                audit=lambda e: audit.write(e))
+            browser_bridge.start()
+        except Exception as exc:  # 브리지 실패가 에이전트 전체를 막지 않게
+            audit.write({"event": "browser_bridge_init_failed",
+                         "error": str(exc)})
+            browser_bridge = None
+
     actions = ActionExecutor(
         runner=ProgramRunner(config.get("allowed_programs") or []), audit=audit,
         writer=FileWriter(guard, enabled=bool(config.get("allow_file_write")),
                           audit=audit),
         # ui_macro execution_id 중복 방지 기록 (로컬 7일, 재시작 유지)
-        macro_store_path=os.path.join(state_dir, "macro_executions.sqlite3"))
+        macro_store_path=os.path.join(state_dir, "macro_executions.sqlite3"),
+        browser_bridge=browser_bridge)
     processor = CommandProcessor(
         validator, fs, registry=registry, audit=audit, actions=actions,
         approver=ui.approver() if ui_enabled else None,
@@ -233,6 +257,7 @@ def build_agent(config: dict, *, ui_enabled: bool = True,
         "direct": direct,
         "access_gate": gate,
         "status": status,
+        "browser_bridge": browser_bridge,
         "controller": controller,
         "ui": ui,
         "handle": handle,

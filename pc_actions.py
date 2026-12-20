@@ -226,7 +226,8 @@ def _is_file_dialog_window(win: dict) -> bool:
 
 
 def _pick_file_dialog(windows: list, window_title=None,
-                      window_handle=None) -> Optional[dict]:
+                      window_handle=None,
+                      owner_window_handle=None) -> Optional[dict]:
     # 열거된 최상위 창 목록에서 파일 대화상자 하나를 고른다.
     # EnumWindows 순서는 z-order(맨 앞부터)라 모달 대화상자가 먼저 온다.
     # window_handle 지정 시 그 창만, window_title 지정 시 부분 일치 중
@@ -243,6 +244,17 @@ def _pick_file_dialog(windows: list, window_title=None,
                  if needle in str(w.get("title") or "").lower()]
     else:
         cands = [w for w in cands if _is_file_dialog_window(w)]
+    if owner_window_handle:
+        owned = [w for w in cands
+                 if int(w.get("owner_handle") or 0)
+                 == int(owner_window_handle)]
+        if owned:
+            cands = owned
+        elif any(w.get("owner_handle") for w in cands):
+            # 소유자가 확인되는데 내 창이 아니면 남의 대화상자다.
+            return None
+        elif len(cands) > 1:
+            return None
     if not cands:
         return None
 
@@ -285,6 +297,7 @@ def _file_dialog_args(args: dict) -> dict:
     return {"path": path, "action": action,
             "window_title": args.get("window_title"),
             "window_handle": args.get("window_handle"),
+            "owner_window_handle": args.get("owner_window_handle"),
             "timeout_seconds": timeout, "submit": submit}
 
 
@@ -1020,7 +1033,7 @@ class FakeUIABackend:
 
     def file_dialog(self, path=None, action="open", window_title=None,
                     window_handle=None, timeout_seconds=5,
-                    submit=True) -> dict:
+                    submit=True, owner_window_handle=None) -> dict:
         dlg = self.file_dialog_data
         if dlg is False:
             raise FSError("파일 선택 대화상자를 찾을 수 없습니다. "
@@ -1147,11 +1160,10 @@ class PywinautoBackend:
                 return win
             raise FSError("창을 찾을 수 없습니다: %s" % window_title,
                           "UI_ELEMENT_NOT_FOUND")
-        win = self._desktop.window(active_only=True)
-        if not win.exists(timeout=5):
-            raise FSError("창을 찾을 수 없습니다: (활성 창)",
-                          "UI_ELEMENT_NOT_FOUND")
-        return win
+        raise FSError(
+            "대상 창이 지정되지 않았습니다. 활성 창으로는 보내지 않습니다. "
+            "ui_windows 후 ui_window_select로 내 창을 소유하세요.",
+            "UI_WINDOW_NOT_CLAIMED")
 
     def snap_window(self, side, window_title=None, window_handle=None) -> dict:
         """창을 모니터 작업 영역 왼쪽/오른쪽 절반(또는 전체)으로 맞춘다.
@@ -1876,7 +1888,7 @@ class PywinautoBackend:
 
     def file_dialog(self, path=None, action="open", window_title=None,
                     window_handle=None, timeout_seconds=5,
-                    submit=True) -> dict:
+                    submit=True, owner_window_handle=None) -> dict:
         # 파일 선택 대화상자 한 번에 처리 (Owner 2026-12-14 추가 수정).
         # 배경: 크롬 "파일 선택" 뒤 뜨는 네이티브 "열기" 대화상자(#32770)를
         # UIA 창 검색이 못 찾아 ui_tree 가 실패했다(단톡방 #3689).
@@ -1894,9 +1906,10 @@ class PywinautoBackend:
         deadline = _t.time() + float(timeout_seconds)
         dlg = None
         while True:
-            dlg = _pick_file_dialog(self._win32_windows(),
-                                    window_title=window_title,
-                                    window_handle=window_handle)
+            dlg = _pick_file_dialog(
+                self._win32_windows(), window_title=window_title,
+                window_handle=window_handle,
+                owner_window_handle=owner_window_handle)
             if dlg is not None or _t.time() >= deadline:
                 break
             _t.sleep(0.25)
@@ -3334,7 +3347,13 @@ class ActionExecutor:
              "ui_window_snap", "ui_window_select", "ui_window_release",
              "ui_window_move", "screenshot", "write_file",
              # v1.32
-             "ui_snapshot", "ui_click_ref", "ui_type_ref", "ui_macro"}
+             "ui_snapshot", "ui_click_ref", "ui_type_ref", "ui_macro",
+             # v1.34 브라우저 확장 브리지
+             "browser_status", "browser_tabs", "browser_snapshot",
+             "browser_read", "browser_wait_for", "browser_release_tab",
+             "browser_navigate", "browser_new_tab", "browser_select_tab",
+             "browser_close_tab", "browser_click", "browser_type",
+             "browser_scroll"}
 
     #: 창 지정을 생략하면 보낸 사람의 고정 창(ui_window_select)을 쓰는 동사.
     #: ui_file_dialog 는 대화상자가 별도 창이라 제외한다.
@@ -3351,7 +3370,8 @@ class ActionExecutor:
                  *, clock: Callable[[], float] = time.time,
                  sleep: Callable[[float], None] = time.sleep,
                  macro_store: Optional[MacroExecutionStore] = None,
-                 macro_store_path: Optional[str] = None):
+                 macro_store_path: Optional[str] = None,
+                 browser_bridge: Any = None):
         self.runner = runner or ProgramRunner()
         self.writer = writer or FileWriter()  # 기본 꺼짐(체크 전 거부)
         self._backend = backend  # None 이면 첫 UI 동사에서 lazy 생성
@@ -3363,7 +3383,7 @@ class ActionExecutor:
         from virtual_mouse import VirtualMouse, WindowLocks
         self.virtual_mouse = virtual_mouse or VirtualMouse()
         self._window_locks = WindowLocks()
-        # 에이전트별 고정 창 (v1.31, Owner #4432): sender -> {handle,title}
+        # 에이전트별 배타 소유 창 (v1.36): sender -> {handle,title,...}
         # 창 지정을 생략한 명령이 활성 창(다른 에이전트 창)으로 가는
         # 일을 막는다. 프로그램 재시작하면 초기화된다.
         self._bound_windows: dict = {}
@@ -3375,15 +3395,51 @@ class ActionExecutor:
         self._snapshots: dict = {}
         self._latest_snapshot: dict = {}
         self._snapshot_lock = threading.Lock()
+        # v1.34 브라우저 확장 브리지. None 이면 browser_* 는
+        # BROWSER_NOT_CONNECTED 로 거부하고 ui_* 경로는 그대로 동작한다.
+        self.browser_bridge = browser_bridge
 
     @staticmethod
     def _sender_key(sender) -> str:
-        return str(sender or "").strip().lstrip("@").lower()
+        return str(sender or "").strip().lstrip("@").lower() or "unknown"
 
     def bound_window(self, sender) -> Optional[dict]:
         with self._bound_lock:
             hit = self._bound_windows.get(self._sender_key(sender))
             return dict(hit) if hit else None
+
+    def _claim_window(self, sender, handle, title=None) -> dict:
+        """창을 한 에이전트만 소유하게 한다(v1.36).
+
+        같은 창을 다른 에이전트가 이미 소유했으면 실행 전에 거부한다.
+        에이전트가 새 창을 소유하면 이전 창 소유는 자동으로 풀린다.
+        """
+        key = self._sender_key(sender) or "unknown"
+        handle = int(handle)
+        with self._bound_lock:
+            for owner, bound in self._bound_windows.items():
+                if owner != key and int(bound.get("handle") or 0) == handle:
+                    raise FSError(
+                        "창(handle %s, %s)은 %s가 소유해 사용 중입니다. "
+                        "같은 창을 동시에 조작하지 않습니다. ui_windows로 "
+                        "다른 창을 고르거나 소유자가 ui_window_release한 뒤 "
+                        "ui_window_select하세요."
+                        % (handle, title or bound.get("title") or "?", owner),
+                        "UI_WINDOW_OWNED",
+                        {"window_handle": handle, "window_title": title,
+                         "owner": owner, "sender": key})
+            bound = {"handle": handle, "title": title, "owner": key,
+                     "claimed_at": self.clock(),
+                     "last_used_at": self.clock()}
+            self._bound_windows[key] = bound
+            return dict(bound)
+
+    def _window_owner(self, handle):
+        with self._bound_lock:
+            for owner, bound in self._bound_windows.items():
+                if int(bound.get("handle") or 0) == int(handle):
+                    return owner
+        return None
 
     @property
     def backend(self):
@@ -3453,16 +3509,8 @@ class ActionExecutor:
             return None, args.get("window_title")
         if bound:
             return bound.get("handle"), bound.get("title")
-        try:
-            wins = self.backend.windows()
-            active = next((w for w in wins if w.get("active")
-                           or w.get("foreground")), None)
-            if active:
-                return active.get("handle"), active.get("title")
-            if len(wins) == 1:
-                return wins[0].get("handle"), wins[0].get("title")
-        except Exception:
-            pass
+        # v1.36: 활성/포그라운드 창 폴백 금지. 그 창은 Owner가 쓰는
+        # 창일 수 있고, 에이전트 가상 입력이 실제 작업과 섞인다.
         return None, None
 
     def execute(self, command: str, args: dict,
@@ -3479,27 +3527,54 @@ class ActionExecutor:
         if command in ("ui_click_ref", "ui_type_ref"):
             return self._execute_ref(command, args, sender,
                                      in_macro=_in_macro)
+        if command.startswith("browser_"):
+            # 웹페이지 내부 작업은 확장 브리지로 (v1.34). 연결이 없으면
+            # 추정 클릭 없이 오류로 중단한다 — 폴백 판단은 에이전트 몫.
+            if self.browser_bridge is None:
+                raise FSError(
+                    "브라우저 브리지가 꺼져 있습니다. ui_* 로 폴백하거나 "
+                    "중단·보고하세요.", "BROWSER_NOT_CONNECTED")
+            return self.browser_bridge.execute(command, args, sender)
         bound = None
-        if command in self.BOUND_WINDOW_VERBS \
-                and not args.get("window_handle") \
-                and not args.get("window_title"):
-            bound = self.bound_window(sender)
-            if bound:
-                # 고정 창이 닫혔으면 활성 창으로 폴백하지 않고
-                # backend 가 handle 없음으로 거부하게 그대로 보낸다.
-                args["window_handle"] = bound["handle"]
-        if command in self.BOUND_WINDOW_VERBS and (
-                args.get("expected_window_handle") is not None
-                or args.get("expected_window_title") is not None):
+        if command in self.BOUND_WINDOW_VERBS:
+            if not args.get("window_handle") and not args.get("window_title"):
+                bound = self.bound_window(sender)
+                if bound:
+                    args["window_handle"] = bound["handle"]
             actual_handle, actual_title = self._actual_window_for_args(
                 args, sender, bound)
-            self._check_expected_window(
-                args, actual_handle=actual_handle,
-                actual_title=actual_title)
+            if args.get("expected_window_handle") is not None \
+                    or args.get("expected_window_title") is not None:
+                self._check_expected_window(
+                    args, actual_handle=actual_handle,
+                    actual_title=actual_title)
+            if actual_handle is None:
+                raise FSError(
+                    "대상 창이 고정되지 않았습니다. 활성 창으로는 보내지 "
+                    "않습니다. ui_windows로 내 창 handle을 확인해 "
+                    "ui_window_select로 먼저 소유하세요.",
+                    "UI_WINDOW_NOT_CLAIMED", {"sender": self._sender_key(sender)})
+            # 명시 handle/제목으로 온 명령도 소유를 확정한다. 다른
+            # 에이전트 소유 창이면 여기서 거부돼 단계가 섞이지 않는다.
+            bound = self._claim_window(sender, actual_handle, actual_title)
+            args["window_handle"] = int(actual_handle)
+            if actual_title:
+                args.setdefault("window_title", actual_title)
+        if command == "ui_file_dialog":
+            # 파일 대화상자는 소유 창의 자식이어야 한다. 소유 창이 없으면
+            # Owner/다른 에이전트 대화상자를 건드릴 수 있어 거부한다.
+            bound = self.bound_window(sender)
+            if not bound:
+                raise FSError(
+                    "파일 대화상자는 먼저 내 창을 ui_window_select로 "
+                    "소유한 뒤 사용하세요.", "UI_WINDOW_NOT_CLAIMED",
+                    {"sender": self._sender_key(sender)})
+            args.setdefault("owner_window_handle", bound["handle"])
         if command in ("ui_tree", "ui_snapshot", "ui_read", "ui_click", "ui_click_at", "ui_scroll_at", "ui_file_dialog", "ui_type", "ui_key", "ui_scroll", "ui_tabs", "ui_window_snap", "ui_window_select", "ui_window_move", "screenshot"):
-            # 같은 창 동시 조작 방지 (AI별 가상 마우스 충돌 방지)
-            lock = self._window_locks.lock_for(
-                args.get("window_handle") or args.get("window_title"))
+            lock_key = (args.get("window_handle")
+                        if command != "ui_file_dialog"
+                        else "file-dialog:%s" % bound["handle"])
+            lock = self._window_locks.lock_for(lock_key)
             with lock:
                 data = self._execute(command, args, sender)
         else:
@@ -4110,7 +4185,7 @@ class ActionExecutor:
                     "steps": len(spec["steps"])})
         return result
 
-    def _run_program(self, args: dict) -> dict:
+    def _run_program(self, args: dict, sender=None) -> dict:
         """실행 전 열린 창·탭 확인 — 이미 있으면 재사용, 중복 실행 금지.
 
         Owner 지시(2026-12-13): 항상 창마다 원하는 프로그램이 있는지
@@ -4141,12 +4216,27 @@ class ActionExecutor:
                                     urls[0] if urls else None) or any(
                             _tab_matches(tab, t, None) for t in titles) or any(
                             _tab_matches(tab, None, u) for u in urls):
-                        sel = self.backend.tabs(index=tab.get("index"))
+                        tab_handle = tab.get("window_handle")
+                        owner = (self._window_owner(tab_handle)
+                                 if tab_handle else None)
+                        if owner and owner != self._sender_key(sender):
+                            continue
+                        if tab_handle:
+                            self._claim_window(sender, tab_handle,
+                                               tab.get("title"))
+                            sel = self.backend.tabs(
+                                index=tab.get("index"),
+                                window_handle=tab_handle)
+                            reused_tab = sel.get("selected") or tab
+                        else:
+                            # 소유 창을 확정 못 하면 탭을 선택하지 않는다.
+                            reused_tab = tab
                         return {
                             "program": resolved, "args": clean_args,
                             "pid": None, "cwd": args.get("cwd"),
                             "already_running": True, "reused": True,
-                            "reused_tab": sel.get("selected") or tab,
+                            "reused_tab": reused_tab,
+                            "bound_window": self.bound_window(sender),
                             "message": "이미 열린 탭을 재사용했습니다: %s"
                                        % (tab.get("title") or "?"),
                         }
@@ -4157,6 +4247,12 @@ class ActionExecutor:
                 title_hit = any(t.lower() in title.lower() for t in titles)
                 proc_hit = bool(proc) and proc == base and not is_browser
                 if title_hit or proc_hit:
+                    owner = (self._window_owner(win.get("handle"))
+                             if win.get("handle") else None)
+                    if owner and owner != self._sender_key(sender):
+                        continue
+                    if win.get("handle"):
+                        self._claim_window(sender, win["handle"], title)
                     return {
                         "program": resolved, "args": clean_args,
                         "pid": win.get("process_id"), "cwd": args.get("cwd"),
@@ -4179,7 +4275,7 @@ class ActionExecutor:
             data = self.writer.write_file(args.get("path"), args.get("content"),
                                           append=bool(args.get("append")))
         elif command == "run_program":
-            data = self._run_program(args)
+            data = self._run_program(args, sender)
         elif command == "open_chrome":
             # 프로필 이름(yo/2)·이메일로 크롬 새 창을 바로 연다 (v1.30).
             # run_program 재사용 로직을 타면 다른 프로필 탭을 재사용할 수
@@ -4219,11 +4315,11 @@ class ActionExecutor:
                 self.sleep(0.25)
             if len(candidates) == 1:
                 hit = candidates[0]
-                auto_bound = {"handle": int(hit["handle"]),
-                              "title": hit.get("title")}
-                key = self._sender_key(sender) or "unknown"
-                with self._bound_lock:
-                    self._bound_windows[key] = auto_bound
+                try:
+                    auto_bound = self._claim_window(
+                        sender, hit["handle"], hit.get("title"))
+                except FSError:
+                    auto_bound = None
             data.update({
                 "window_handle": auto_bound["handle"] if auto_bound else None,
                 "window_title": auto_bound["title"] if auto_bound else None,
@@ -4283,18 +4379,14 @@ class ActionExecutor:
                                   % args["window_title"],
                                   "UI_ELEMENT_NOT_FOUND")
             key = self._sender_key(sender) or "unknown"
-            bound = {"handle": int(hit["handle"]),
-                     "title": hit.get("title")}
-            with self._bound_lock:
-                also = sorted(k for k, v in self._bound_windows.items()
-                              if k != key
-                              and v.get("handle") == bound["handle"])
-                self._bound_windows[key] = bound
+            bound = self._claim_window(sender, hit["handle"],
+                                       hit.get("title"))
             data = {"selected_by": key, "bound_window": bound,
-                    "also_selected_by": also,
-                    "note": "이후 창 지정 없는 UI 명령은 이 창으로 "
-                            "갑니다. 바꾸려면 ui_window_select 를 다시, "
-                            "풀려면 ui_window_release 를 보내세요."}
+                    "also_selected_by": [], "exclusive": True,
+                    "note": "이 창은 이제 나만 소유합니다. 이후 창 지정 "
+                            "없는 UI 명령은 이 창으로 갑니다. 바꾸려면 "
+                            "ui_window_select 를 다시, 풀려면 "
+                            "ui_window_release 를 보내세요."}
         elif command == "ui_window_release":
             key = self._sender_key(sender) or "unknown"
             with self._bound_lock:
@@ -4333,14 +4425,16 @@ class ActionExecutor:
                 # 어디를 누르는지 볼 수 있게 한다.
                 self.virtual_mouse.show(
                     sender, click_args["x"], click_args["y"],
-                    label="click_at")
+                    label="click_at",
+                    window_handle=args.get("window_handle"))
             data = self.backend.click_at(**click_args)
         elif command == "ui_scroll_at":
             scroll_args = _scroll_at_args(args)
             if scroll_args["relative_to"] == "screen":
                 self.virtual_mouse.show(
                     sender, scroll_args["x"], scroll_args["y"],
-                    label="scroll_at")
+                    label="scroll_at",
+                    window_handle=args.get("window_handle"))
             data = self.backend.scroll_at(**scroll_args)
         elif command == "ui_file_dialog":
             data = self.backend.file_dialog(**_file_dialog_args(args))
@@ -4358,6 +4452,11 @@ class ActionExecutor:
                 raise FSError("허용 키가 아닙니다: %s" % key, "UNKNOWN_COMMAND")
             data = self.backend.key(key, window_title=args.get("window_title"),
                                         window_handle=args.get("window_handle"))
+            if isinstance(data, dict):
+                states = getattr(self.virtual_mouse, "input_states", None)
+                if states is not None:
+                    data["virtual_keyboard"] = states.key(
+                        sender, key, args.get("window_handle"))
         elif command == "ui_scroll":
             direction = str(args.get("direction") or "down").strip().lower()
             if direction not in SCROLL_DIRECTIONS:
@@ -4396,13 +4495,15 @@ class ActionExecutor:
             data["virtual_mouse"] = self.virtual_mouse.show(
                 sender, center[0], center[1],
                 label=str(data.get("clicked") or data.get("typed_into")
-                          or data.get("scrolled") or command))
+                          or data.get("scrolled") or command),
+                window_handle=args.get("window_handle"))
         if command == "ui_tabs" and isinstance(data, dict) \
                 and data.get("selected"):
             center = data.get("center") or [None, None]
             data["virtual_mouse"] = self.virtual_mouse.show(
                 sender, center[0], center[1],
-                label=str(data["selected"].get("title") or ""))
+                label=str(data["selected"].get("title") or ""),
+                window_handle=args.get("window_handle"))
         self.audit({"event": "action", "command": command, "sender": sender,
                     "target": args.get("name") or args.get("program") or args.get("key") or args.get("path")
                     or args.get("title_contains") or args.get("url_contains")})
@@ -4583,6 +4684,32 @@ def approval_detail(command: str, args: dict) -> str:
             len(steps), args.get("execution_id") or "?",
             ", 실패 시 캡처" if args.get("capture_on_failure") else "",
             " → ".join(parts)[:600])
+    if command.startswith("browser_"):
+        profile = args.get("profile") or "연결된 프로필"
+        if command in ("browser_navigate", "browser_new_tab"):
+            return "브라우저 이동 (%s): %s" % (profile, args.get("url") or "새 탭")
+        if command == "browser_click":
+            target = args.get("text") or args.get("selector") \
+                or ("ref %s" % args.get("ref"))
+            return "브라우저 클릭 (%s): %s" % (profile, str(target)[:80])
+        if command == "browser_type":
+            text = str(args.get("input_text") or args.get("text") or "")
+            target = (args.get("target_text") or args.get("selector")
+                      or ("ref %s" % args.get("ref")) or "입력칸")
+            return "브라우저 입력 (%s): %s 에 %d자" % (
+                profile, str(target)[:60], len(text))
+        if command == "browser_close_tab":
+            return "브라우저 탭 닫기 (%s): tab %s" % (
+                profile, args.get("tab_id"))
+        if command == "browser_select_tab":
+            return "브라우저 탭 고정 (%s): %s" % (
+                profile, args.get("tab_id") or args.get("title_contains")
+                or args.get("url_contains") or "?")
+        if command == "browser_scroll":
+            return "브라우저 스크롤 (%s): %s %s" % (
+                profile, args.get("direction") or "down",
+                args.get("amount") or 600)
+        return "브라우저 %s (%s)" % (command, profile)
     if command == "ui_tabs":
         query = args.get("title_contains") or args.get("title")
         url = args.get("url_contains") or args.get("url")

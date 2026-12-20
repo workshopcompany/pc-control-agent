@@ -1,4 +1,4 @@
-# PC 제어 프로그램 API 명세 (v1.33, agent 0.2.28-v1.33)
+# PC 제어 프로그램 API 명세 (v1.36, agent 0.2.31-v1.36)
 
 명령은 구조화 JSON(`type: pc.command`, `request_id`, `command`, `args`,
 `issued_at`, `expires_at`)만 받는다. 직접 채널
@@ -169,10 +169,85 @@
 
 기존 오류 코드 전체는 `security.py` 의 `ERROR_CODES` 가 기준이다.
 
-## 다음 단계 (이번 버전에 없음): 브라우저 확장 브리지 — 읽기 먼저
+## v1.34 추가 동사: 브라우저 확장 브리지 browser_* (v1.35 입력 인자 수정)
 
-크롬 확장으로 DOM 을 직접 읽는 브리지는 v1.33 에도 포함하지 않는다.
-다음 단계로 열 때는 읽기 전용(DOM 스냅샷/텍스트 읽기)부터 붙이고,
-클릭·입력·전송 등 조작은 별도 결정 뒤에 연다. UIA ref 와 DOM ref 의
-번호 체계를 섞을지도 그때 정한다. 그전까지 브라우저 조작은 UIA
-동사(`ui_snapshot`/`ui_macro` 포함)로 한다.
+2026-12-18 Owner 지시(#5674), 통합안 #5671의 ② 확장 브리지.
+기존 크롬 프로필에 설치한 확장이 로컬 전용(127.0.0.1:18767, 페어링 토큰)
+WebSocket으로 PC 프로그램에 붙는다. 새로 로그인하지 않고 기존 로그인
+세션을 그대로 쓴다. 확장은 프로필마다 따로 설치하므로 설치한 프로필만
+쓸 수 있다(설치 범위 = 로그인 범위). 설치법은 `chrome_extension/INSTALL.md`.
+
+폴백 순서: 웹페이지 작업은 `browser_*` 먼저, 실패하거나 브라우저 밖
+작업(데스크톱 앱·파일창·전원 종료)은 `ui_*`로. 브리지 연결이 안 되면
+추정 클릭 없이 `BROWSER_NOT_CONNECTED`로 중단·보고한다.
+폰 허용 게이트(pc_locked)는 `browser_*`에도 동일하게 적용된다.
+
+공통 인자: `profile?`(확장 팝업에 적은 프로필 이름, 예 yo/2 — 프로필이
+둘 이상 붙어 있고 고정 탭도 없으면 `BROWSER_PROFILE_AMBIGUOUS`),
+`tab_id?`(생략 시 내 소유 탭만, 없으면 `BROWSER_TAB_NOT_CLAIMED`).
+
+### 읽기 (자동)
+
+- `browser_status` — 브리지 실행 여부, 연결된 프로필 목록, 고정 탭.
+- `browser_tabs` — 탭 목록(tab_id·title·url·active).
+- `browser_snapshot` — 보이는 상호작용 요소에 `b1` 형식 ref 부여
+  (UIA ref와 다른 체계, 90초 유효). args: `limit?`(기본 150, 최대 500),
+  `name_contains?`. 결과: elements(ref·tag·role·name·type·value·href·
+  disabled·checked·center), total_elements, returned, truncated.
+  비밀번호 값은 읽지 않는다.
+- `browser_read` — args: `selector?` 또는 `text_contains?`,
+  `max_chars?`(기본 8000). 생략하면 페이지 본문 텍스트.
+- `browser_wait_for` — args: `selector`/`text_contains`/`url_contains`
+  중 하나, `timeout_seconds?`(기본 10, 최대 30). 조건이 맞을 때까지 대기.
+- `browser_release_tab` — 내 탭 고정 해제.
+
+### 조작 (승인)
+
+- `browser_navigate` — args: `url`(http/https만, 아니면
+  `BROWSER_NAVIGATION_DENIED`). 로드 완료까지 최대 30초 대기.
+- `browser_new_tab` — args: `url?`(기본 about:blank). 새 탭을 열고
+  내 탭으로 고정한다. 포커스는 가져오지 않는다.
+- `browser_select_tab` — args: `tab_id` 또는 `title_contains`/
+  `url_contains`(유일해야 함, 아니면 `BROWSER_TAB_AMBIGUOUS`),
+  `activate?`(기본 false — 고정만 하고 화면은 안 바꿈).
+- `browser_close_tab` — args: `tab_id`(필수).
+- `browser_click` — 대상은 `ref`(`b12`)/`selector`/`text`(+`role?`,
+  `nth?`) 중 정확히 하나. 중복이면 `BROWSER_ELEMENT_AMBIGUOUS`와
+  후보 목록을 반환하고 임의 선택하지 않는다.
+- `browser_type` (v1.35 수정) — 대상은 `ref`/`selector`/`target_text`
+  (+`role?`, `nth?`) 중 정확히 하나, 입력값은 `input_text`(필수,
+  최대 20000자, 빈 문자열=삭제)·`append?`. 예:
+  `{ref:"b8", input_text:"..."}`,
+  `{target_text:"Search", role:"textbox", input_text:"..."}`.
+  하위호환으로 `{ref|selector, text}`는 text를 입력값으로,
+  `{text, input_text}`는 text를 대상 이름으로 본다. (v1.34는 입력
+  문자열 text를 대상 지정으로도 세어 `{ref, text}`가 거부되는 버그가
+  있었다.) target_text 대상 입력은 확장 1.35 이상이 필요하고,
+  ref/selector 입력은 구확장 1.34에서도 동작한다.
+  비밀번호/파일/숨김 칸은 `BLOCKED_SENSITIVE`로 거부한다. 입력 후
+  값으로 검증해 `verified`를 반환한다. DOM 클릭이라 사이트가 반응하지
+  않으면 `ui_click_at`으로 폴백한다.
+- `browser_scroll` — args: `direction`(down/up/left/right),
+  `amount?`(기본 600px), `selector?`(주면 그 요소로 스크롤).
+
+탭 소유(v1.36): 다른 에이전트가 소유한 탭은 읽기·조작·재선택 모두
+`BROWSER_TAB_OWNED`로 거부한다. 소유 탭이 없으면 활성 탭으로 폴백하지
+않는다. `activate`는 무시되어 실제 포커스를 가져가지 않는다.
+ref 만료/화면 변경은 `BROWSER_REF_STALE` — `browser_snapshot`을 다시 찍는다.
+확장 응답 시간 초과는 `BROWSER_TIMEOUT` — 실행 여부가 불확실하므로
+같은 명령을 바로 재전송하지 말고 `browser_snapshot`으로 먼저 확인한다.
+
+
+## v1.36 동시조작 격리
+
+- UI 명령은 소유한 창에서만 실행된다. `ui_windows`로 handle을 확인하고
+  `ui_window_select`로 먼저 소유한다. 소유 창이 없으면
+  `UI_WINDOW_NOT_CLAIMED`, 다른 에이전트 창이면 `UI_WINDOW_OWNED`다.
+  활성/포그라운드 창 폴백은 없다.
+- 창 소유는 배타적이다. 새 창을 고르면 이전 소유가 풀리고,
+  `ui_window_release`로 해제한다. `ui_windows`의 `selected_by`로 소유자를 본다.
+- 직접 채널은 에이전트별 큐로 병렬 처리한다(같은 에이전트만 순서 보장).
+  다른 창/탭 작업은 동시에 진행되고, 같은 창은 handle 락으로 직렬화된다.
+- 실제 커서/키보드/포그라운드는 쓰지 않는다. 가상 마우스/키보드 상태는
+  에이전트별로 따로다. 같은 창/탭을 Owner와 동시에 쓰면 그 안에서는
+  여전히 섞일 수 있어, 에이전트마다 다른 창/탭을 소유해야 한다.

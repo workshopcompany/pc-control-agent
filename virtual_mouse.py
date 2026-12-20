@@ -15,8 +15,12 @@ v1.23 (Owner 2026-12-14 "가상마우스가 화면에 안 보여"):
 - 모니터가 꺼져 있으면 보이지 않는 게 정상이다. 표시 실패가 명령
   실패가 되면 안 된다.
 
-동시 명령 충돌 방지: UI 동사는 창(window_title/handle) 단위 락으로
-직렬화한다. 같은 창을 두 AI가 동시에 만지지 않고, 다른 창은 병렬 가능.
+동시 명령 충돌 방지 (v1.36): 창은 한 에이전트만 소유(lease)하고,
+UI 동사는 정규화된 창 핸들 단위 락으로 직렬화한다. 다른 창은 병렬
+가능하다. 실제 커서·실제 키보드·포그라운드는 쓰지 않으며, 에이전트마다
+가상 마우스 위치/버튼/키 상태가 따로 있다. Windows 데스크톱에는 실제
+포커스가 하나뿐이므로, 같은 창/탭을 Owner와 에이전트가 동시에 쓰는
+경우까지 분리할 수는 없고 그 창은 한쪽이 비워야 한다.
 """
 
 from __future__ import annotations
@@ -33,6 +37,9 @@ AGENT_COLORS = {
     "pickle": "#2ecc71",
     "keyring": "#b45cff",
     "boo": "#ff4d7e",
+    "mochi": "#00b8a9",
+    "mungchi": "#f15bb5",
+    "mongshil": "#fee440",
     "owner": "#ffd02e",
 }
 DEFAULT_COLOR = "#9aa0a6"
@@ -55,19 +62,63 @@ def colorref(hex_color: str) -> int:
     return r | (g << 8) | (b << 16)
 
 
+def canonical_window_key(window_key=None) -> str:
+    """제목/핸들 표기가 달라도 같은 창이면 같은 락 키를 쓴다."""
+    if isinstance(window_key, int) or str(window_key or "").isdigit():
+        return "hwnd:%d" % int(window_key)
+    return "window:%s" % str(window_key or "(unclaimed)").strip().casefold()
+
+
 class WindowLocks:
-    """창 단위 락 모음 — 같은 창 동시 조작 방지, 다른 창은 병렬."""
+    """창 단위 재진입 락 — 같은 창 직렬화, 다른 창은 병렬."""
 
     def __init__(self):
         self._guard = threading.Lock()
-        self._locks: dict[str, threading.Lock] = {}
+        self._locks: dict[str, threading.RLock] = {}
 
-    def lock_for(self, window_key: Optional[str]) -> threading.Lock:
-        key = str(window_key or "(active)")
+    def lock_for(self, window_key=None) -> threading.RLock:
+        key = canonical_window_key(window_key)
         with self._guard:
             if key not in self._locks:
-                self._locks[key] = threading.Lock()
+                self._locks[key] = threading.RLock()
             return self._locks[key]
+
+
+class AgentInputStates:
+    """에이전트별 가상 마우스/키보드 상태. 실제 입력 상태와 무관하다."""
+
+    def __init__(self):
+        self._guard = threading.Lock()
+        self._states: dict[str, dict] = {}
+
+    @staticmethod
+    def _key(sender) -> str:
+        return str(sender or "").strip().lstrip("@").lower() or "unknown"
+
+    def _state(self, sender) -> dict:
+        key = self._key(sender)
+        return self._states.setdefault(key, {
+            "sender": key, "x": None, "y": None, "buttons": [],
+            "keys": [], "window_handle": None, "label": ""})
+
+    def mouse(self, sender, x, y, label="", window_handle=None) -> dict:
+        with self._guard:
+            st = self._state(sender)
+            st.update({"x": x, "y": y, "label": label,
+                       "window_handle": window_handle, "buttons": []})
+            return dict(st)
+
+    def key(self, sender, key, window_handle=None) -> dict:
+        with self._guard:
+            st = self._state(sender)
+            # 키를 눌린 채 남기지 않는다. 상태는 마지막 전송 기록일 뿐이다.
+            st.update({"keys": [], "last_key": key,
+                       "window_handle": window_handle})
+            return dict(st)
+
+    def snapshot(self) -> dict:
+        with self._guard:
+            return {k: dict(v) for k, v in self._states.items()}
 
 
 class VirtualMouse:
@@ -78,8 +129,10 @@ class VirtualMouse:
         self.last_shown: Optional[dict] = None  # 테스트/감사 확인용
         self.last_error: Optional[str] = None   # 표시 실패 사유 (v1.23)
         self._counter = itertools.count(1)
+        self.input_states = AgentInputStates()
 
-    def show(self, sender: Optional[str], x, y, label: str = "") -> dict:
+    def show(self, sender: Optional[str], x, y, label: str = "",
+             window_handle=None) -> dict:
         """마커를 (x, y) 화면 좌표에 표시 예약.
 
         반환 info["shown"] 은 표시 스레드를 띄웠다는 뜻이다. 실제 렌더링
@@ -87,6 +140,9 @@ class VirtualMouse:
         """
         info = {"sender": str(sender or ""), "color": color_for(sender),
                 "x": x, "y": y, "label": label,
+                "window_handle": window_handle,
+                "input_state": self.input_states.mouse(
+                    sender, x, y, label, window_handle),
                 "marker_ms": MARKER_MS, "marker_size": MARKER_SIZE}
         self.last_shown = info
         if not self.enabled or sys.platform != "win32" or x is None or y is None:

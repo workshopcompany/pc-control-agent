@@ -55,6 +55,19 @@ REVERSIBILITY_TEXT = {
     "ui_click_ref": "되돌릴 수 없음 (ref 번호 클릭)",
     "ui_type_ref": "되돌릴 수 없음 (ref 번호 입력)",
     "ui_macro": "되돌릴 수 없음 (여러 단계 화면 조작, 확정 동작 제외)",
+    "browser_status": "변경 없음 (확장 연결 상태 읽기)",
+    "browser_tabs": "변경 없음 (탭 목록 읽기)",
+    "browser_snapshot": "변경 없음 (페이지 요소+ref 읽기)",
+    "browser_read": "변경 없음 (페이지 텍스트 읽기)",
+    "browser_wait_for": "변경 없음 (조건 대기)",
+    "browser_release_tab": "변경 없음 (내 탭 고정 해제)",
+    "browser_navigate": "되돌릴 수 있음 (이전 페이지로 이동 가능)",
+    "browser_new_tab": "되돌릴 수 있음 (탭 닫으면 됨)",
+    "browser_select_tab": "변경 없음 (내 탭 고정만)",
+    "browser_close_tab": "되돌릴 수 없음 (탭 닫기)",
+    "browser_click": "되돌릴 수 없음 (페이지 클릭)",
+    "browser_type": "되돌릴 수 없음 (페이지 입력)",
+    "browser_scroll": "되돌릴 수 있음 (반대 방향 스크롤)",
 }
 
 #: 무엇을 하는지 사람 말로
@@ -87,6 +100,19 @@ ACTION_TEXT = {
     "ui_click_ref": "ref 번호 클릭",
     "ui_type_ref": "ref 번호 입력",
     "ui_macro": "매크로 실행",
+    "browser_status": "브라우저 확장 연결 상태",
+    "browser_tabs": "브라우저 탭 목록",
+    "browser_snapshot": "페이지 스냅샷(ref 번호)",
+    "browser_read": "페이지 텍스트 읽기",
+    "browser_wait_for": "페이지 조건 대기",
+    "browser_release_tab": "내 탭 고정 해제",
+    "browser_navigate": "페이지 이동",
+    "browser_new_tab": "새 탭 열기",
+    "browser_select_tab": "내 탭 고정",
+    "browser_close_tab": "탭 닫기",
+    "browser_click": "페이지 요소 클릭",
+    "browser_type": "페이지 입력",
+    "browser_scroll": "페이지 스크롤",
 }
 
 

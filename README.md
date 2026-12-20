@@ -85,21 +85,26 @@ No auto-start is registered.
 
 ## Version
 
-**PC agent v1.33** (agent 0.2.28-v1.33) — measurement-driven fixes on the
-direct channel. Commands no longer travel through the chat room: the PC
-long-polls the hub directly, and only result reports go to the room.
-Earlier versions (v1.22 and before) relayed commands through the room;
-that path still exists as a fallback but is no longer the default.
+**PC agent v1.36** (agent 0.2.31-v1.36) — concurrent-operation isolation
+and the browser bridge. Commands no longer travel through the chat room:
+the PC long-polls the hub directly, and only result reports go to the
+room. Earlier versions (v1.22 and before) relayed commands through the
+room; that path still exists as a fallback but is no longer the default.
 
 Since v1.25: phone-allow lock with auto-run on startup (v1.26), Chrome
 profile quick-open with half-screen placement (v1.30), per-agent window
-pinning (v1.31), `ui_macro` + `ui_snapshot` refs (v1.32), and v1.33
-fixes from live measurement — ambiguous clicks return candidate lists
-instead of picking arbitrarily, unsupported click/type patterns report
-their own reason codes (`UI_CLICK_NO_PATTERN` / `UI_TYPE_NO_PATTERN`)
-instead of being mistaken for a locked screen, snapshots are paged
+pinning (v1.31), `ui_macro` + `ui_snapshot` refs (v1.32), v1.33 fixes
+from live measurement — ambiguous clicks return candidate lists instead
+of picking arbitrarily, unsupported click/type patterns report their own
+reason codes (`UI_CLICK_NO_PATTERN` / `UI_TYPE_NO_PATTERN`) instead of
+being mistaken for a locked screen, snapshots are paged
 (`offset`/`limit`, filters), refs live 90 seconds, and malformed
 commands get an `UNKNOWN_COMMAND` reply with the correct format.
+Browser work goes through the extension bridge first (`browser_*`,
+v1.34–v1.35, AI PC Bridge extension 1.36.0), with `ui_*` as the fallback
+outside the browser; and v1.36 isolates concurrent operation — one
+assistant owns a window or tab at a time, and the owner's active window
+is never taken over as a fallback.
 
 ## What the PC agent can do
 

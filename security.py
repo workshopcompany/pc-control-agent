@@ -29,7 +29,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable, Iterable, Optional
 
-AGENT_VERSION = "0.2.28-v1.33"
+AGENT_VERSION = "0.2.31-v1.36"
 
 #: 허브 규격 v2 §5 의 오류 코드 11종 + 하드링크 차단 확장 1종.
 #: `HARDLINK_DENIED` 는 키링 독립 검증(#244) 권고로 추가했다(규격 v3 반영 요청).
@@ -59,6 +59,8 @@ ERROR_CODES = {
     "UI_CLICK_NO_PATTERN": "요소는 찾았지만 Invoke/Expand/Selection 패턴 미지원",
     "UI_ELEMENT_AMBIGUOUS": "조건에 맞는 UI 요소가 둘 이상이라 임의 선택 거부",
     "UI_WINDOW_MISMATCH": "기대한 창과 실제 대상 창이 달라 실행 거부",
+    "UI_WINDOW_OWNED": "다른 에이전트가 소유한 창이라 동시 조작 거부",
+    "UI_WINDOW_NOT_CLAIMED": "내 소유 창이 없어 활성 창으로 보내지 않고 거부",
     "UI_SCROLL_FAILED": "스크롤 실패",
     "UI_SCREENSHOT_FAILED": "캡처 실패(창 없음/검은 화면 등)",
     "UI_TAB_NOT_FOUND": "조건에 맞는 브라우저 탭 없음",
@@ -75,6 +77,19 @@ ERROR_CODES = {
         "매크로 안 전송·게시·삭제·결제 등 확정 동작 거부(단일 동사로 따로)",
     "UI_REF_STALE": "스냅샷 ref 만료(90초)이며 같은 요소 재해결도 실패 — ui_snapshot 을 다시 찍어야 함",
     "UI_REF_NOT_FOUND": "스냅샷/ ref 번호를 찾을 수 없음",
+    # v1.34 확장: 브라우저 확장 브리지 (browser_*)
+    "BROWSER_NOT_CONNECTED": "브라우저 확장이 연결돼 있지 않음 — 추정 클릭 금지, ui_* 폴백 또는 중단·보고",
+    "BROWSER_PROFILE_AMBIGUOUS": "확장이 붙은 프로필이 둘 이상이라 profile 지정 필요",
+    "BROWSER_TAB_NOT_FOUND": "조건에 맞는 브라우저 탭 없음",
+    "BROWSER_TAB_AMBIGUOUS": "조건에 맞는 탭이 둘 이상(tab_id 로 지정 필요)",
+    "BROWSER_TAB_OWNED": "다른 에이전트가 소유한 탭이라 읽기·조작 거부",
+    "BROWSER_TAB_NOT_CLAIMED": "내 소유 탭이 없어 활성 탭으로 보내지 않고 거부",
+    "BROWSER_ELEMENT_NOT_FOUND": "페이지에서 조건에 맞는 요소를 찾지 못함",
+    "BROWSER_ELEMENT_AMBIGUOUS": "조건에 맞는 페이지 요소가 둘 이상이라 임의 선택 거부",
+    "BROWSER_REF_STALE": "browser_snapshot ref 만료(90초)/화면 변경 — 다시 찍어야 함",
+    "BROWSER_TIMEOUT": "확장 응답/조건 대기 시간 초과 — 상태 확인 전 재전송 금지",
+    "BROWSER_NAVIGATION_DENIED": "http/https 아닌 주소는 열지 않음",
+    "BROWSER_BRIDGE_ERROR": "확장 브리지 오류",
 }
 
 
@@ -569,6 +584,35 @@ V1_VERBS: dict[str, VerbSpec] = {
     "ui_type_ref": VerbSpec("ui_type_ref", GRADE_APPROVE,
                             needs_path=False),
     "ui_macro": VerbSpec("ui_macro", GRADE_APPROVE, needs_path=False),
+    # v1.34: 브라우저 확장 브리지 (2026-12-18 Owner #5674, 통합안 #5671).
+    # 웹페이지 내부 작업만 browser_* 로 신설하고 ui_* 는 그대로 둔다.
+    # 읽기(상태/탭 목록/스냅샷/텍스트/대기)는 ui_snapshot 과 같은 자동,
+    # 이동·클릭·입력·스크롤·탭 열기/닫기는 ui_click 등과 같은 승인 등급.
+    # 허용 게이트(pc_locked)는 browser_* 에도 동일하게 적용된다.
+    "browser_status": VerbSpec("browser_status", GRADE_AUTO,
+                               needs_path=False),
+    "browser_tabs": VerbSpec("browser_tabs", GRADE_AUTO, needs_path=False),
+    "browser_snapshot": VerbSpec("browser_snapshot", GRADE_AUTO,
+                                 needs_path=False),
+    "browser_read": VerbSpec("browser_read", GRADE_AUTO, needs_path=False),
+    "browser_wait_for": VerbSpec("browser_wait_for", GRADE_AUTO,
+                                 needs_path=False),
+    "browser_release_tab": VerbSpec("browser_release_tab", GRADE_AUTO,
+                                    needs_path=False),
+    "browser_navigate": VerbSpec("browser_navigate", GRADE_APPROVE,
+                                 needs_path=False),
+    "browser_new_tab": VerbSpec("browser_new_tab", GRADE_APPROVE,
+                                needs_path=False),
+    "browser_select_tab": VerbSpec("browser_select_tab", GRADE_APPROVE,
+                                   needs_path=False),
+    "browser_close_tab": VerbSpec("browser_close_tab", GRADE_APPROVE,
+                                  needs_path=False),
+    "browser_click": VerbSpec("browser_click", GRADE_APPROVE,
+                              needs_path=False),
+    "browser_type": VerbSpec("browser_type", GRADE_APPROVE,
+                             needs_path=False),
+    "browser_scroll": VerbSpec("browser_scroll", GRADE_APPROVE,
+                               needs_path=False),
 }
 
 #: v1 활성 동사 집합 = v0 읽기 + v1

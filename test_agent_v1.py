@@ -12,6 +12,36 @@ from hub_client import CommandProcessor
 from pc_actions import ActionExecutor, FakeUIABackend, ProgramRunner
 from security import ALL_VERBS, CommandValidator, PathGuard, RequestRegistry
 
+# v1.36부터 UI 명령은 소유한 창이 있어야 한다. 기존 단위 테스트는
+# 가짜 창(1001)을 먼저 ui_window_select한 상태로 본다. 소유권 자체를
+# 검증하는 새 테스트는 _raw_execute를 직접 쓴다.
+_raw_execute = ActionExecutor.execute
+
+
+def _execute_with_claimed_fake_window(self, command, args, sender=None,
+                                      _in_macro=False):
+    if command in ActionExecutor.BOUND_WINDOW_VERBS | {
+            "ui_file_dialog", "ui_macro", "ui_click_ref", "ui_type_ref"}:
+        args = dict(args or {})
+        if self.bound_window(sender) is None:
+            try:
+                wins = self.backend.windows()
+            except Exception:
+                wins = []
+            fake = next((w for w in wins if w.get("handle")), None)
+            handle = args.get("window_handle") or (
+                fake.get("handle") if fake else None)
+            if handle and self._window_owner(handle) is None:
+                self._claim_window(sender, handle,
+                                   args.get("window_title")
+                                   or (fake.get("title") if fake else None))
+                args.setdefault("window_handle", handle)
+    return _raw_execute(self, command, args, sender=sender,
+                        _in_macro=_in_macro)
+
+
+ActionExecutor.execute = _execute_with_claimed_fake_window
+
 
 def payload(command, args, ttl=120):
     now = datetime.now(timezone.utc)
@@ -632,6 +662,7 @@ class WindowControlTest(unittest.TestCase):
                           sender="jarvis")
         self.assertEqual(data["virtual_mouse"]["sender"], "jarvis")
         self.assertEqual(data["virtual_mouse"]["color"], "#2e7dff")
+        ex.execute("ui_window_release", {}, sender="jarvis")
         data2 = ex.execute("ui_type", {"automation_id": "lyrics",
                                        "text": "hi"}, sender="keyring")
         self.assertEqual(data2["virtual_mouse"]["color"], "#b45cff")
@@ -983,7 +1014,7 @@ class ClickAtScrollAtTest(unittest.TestCase):
 
     def test_click_at_screen_default_without_window(self):
         data = self._executor().execute("ui_click_at", {"x": 100, "y": 200})
-        self.assertEqual(data["relative_to"], "screen")
+        self.assertEqual(data["relative_to"], "window")  # v1.36 소유 창 기준
         self.assertEqual(data["center"], [100, 200])
 
     def test_click_at_window_offset_applied(self):
@@ -1007,7 +1038,7 @@ class ClickAtScrollAtTest(unittest.TestCase):
         ex = self._executor()
         for args in ({"y": 1}, {"x": 1}, {"x": "950", "y": 1},
                      {"x": True, "y": 1}, {"x": 40000, "y": 1},
-                     {"x": -1, "y": 1, "window_title": "YouTube"},
+                     {"x": -1, "y": 1, "window_title": "Suno"},
                      {"x": 1, "y": 1, "relative_to": "desktop"},
                      {"x": 1, "y": 1, "button": "middle"}):
             with self.assertRaises(FSError) as ctx:
@@ -1046,7 +1077,7 @@ class ClickAtScrollAtTest(unittest.TestCase):
             self.assertEqual(ctx.exception.code, "UNKNOWN_COMMAND", args)
         with self.assertRaises(FSError) as ctx:
             ex.execute("ui_scroll_at", {"x": 9999, "y": 1,
-                                        "window_title": "YouTube"})
+                                        "window_title": "Suno"})
         self.assertEqual(ctx.exception.code, "UI_CLICK_FAILED")
 
     def test_click_at_scroll_at_approve_grade(self):
@@ -1261,13 +1292,14 @@ class V130ChromeAndSnapTests(unittest.TestCase):
                           {"side": "left", "window_handle": 1001})
         self.assertEqual(data["rect"], [0, 0, 960, 1040])
         data = ex.execute("ui_window_snap",
-                          {"side": "right", "window_title": "YouTube"})
+                          {"side": "right", "window_title": "Suno"})
         self.assertEqual(data["rect"], [960, 0, 1920, 1040])
         with self.assertRaises(FSError):
             ex.execute("ui_window_snap", {"side": "diagonal",
                                           "window_handle": 1001})
-        with self.assertRaises(FSError):
-            ex.execute("ui_window_snap", {"side": "left"})
+        # v1.36: 창 지정이 없으면 내 소유 창을 배치한다.
+        data = ex.execute("ui_window_snap", {"side": "left"})
+        self.assertEqual(data["rect"], [0, 0, 960, 1040])
 
     def test_new_verbs_approve_grade(self):
         from security import GRADE_APPROVE
@@ -1758,7 +1790,7 @@ class TestMacroSnapshotProcessorV132(unittest.TestCase):
 
     def test_grades_and_version(self):
         from security import AGENT_VERSION, GRADE_APPROVE, GRADE_AUTO
-        self.assertEqual(AGENT_VERSION, "0.2.28-v1.33")
+        self.assertEqual(AGENT_VERSION, "0.2.31-v1.36")
         self.assertEqual(ALL_VERBS["ui_snapshot"].grade, GRADE_AUTO)
         for verb in ("ui_click_ref", "ui_type_ref", "ui_macro"):
             self.assertEqual(ALL_VERBS[verb].grade, GRADE_APPROVE)
@@ -1814,6 +1846,7 @@ class TestImmediateFixesV133(unittest.TestCase):
         ex = ActionExecutor(backend=backend)
         data = ex.execute("ui_click", {"name": "개요"}, sender="mochi")
         self.assertEqual(data["clicked"], "개요 ")
+        ex.execute("ui_window_release", {}, sender="mochi")
         data = ex.execute("ui_type",
                           {"automation_id": "query-input",
                            "text": "jarvis-test-1217"}, sender="mungchi")

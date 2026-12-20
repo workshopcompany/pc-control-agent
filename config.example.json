@@ -78,5 +78,9 @@
   "command_channel": "direct",
   "direct_wait_seconds": 15,
   "autostart": true,
-  "require_phone_unlock": true
+  "require_phone_unlock": true,
+  "browser_bridge": {
+    "enabled": true,
+    "port": 18767
+  }
 }

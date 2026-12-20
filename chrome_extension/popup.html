@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<style>
+  body { font-family: sans-serif; width: 320px; margin: 12px; font-size: 13px; }
+  label { display: block; margin-top: 10px; font-weight: bold; }
+  input { width: 100%; box-sizing: border-box; padding: 6px; margin-top: 4px; }
+  button { margin-top: 12px; padding: 7px 14px; }
+  #status { margin-top: 10px; padding: 8px; background: #f2f2f2; border-radius: 6px; white-space: pre-wrap; }
+  .hint { color: #555; margin-top: 6px; line-height: 1.45; }
+</style>
+</head>
+<body>
+<h3 style="margin:0">AI PC Bridge</h3>
+<div class="hint">이 프로필의 로그인 세션을 그대로 두고 PC 제어 프로그램과 연결합니다.
+프로필마다 따로 설치·설정하세요. 설치한 프로필만 에이전트가 쓸 수 있습니다.</div>
+
+<label for="label">프로필 이름 (예: yo, 2)</label>
+<input id="label" placeholder="yo">
+
+<label for="token">페어링 토큰</label>
+<input id="token" placeholder="PC 프로그램 state/browser_bridge_token.txt 내용">
+<div class="hint">토큰은 이 PC 밖으로 나가지 않습니다. 연결은 127.0.0.1 로컬 전용입니다.</div>
+
+<label for="port">포트</label>
+<input id="port" type="number" value="18767">
+
+<button id="save">저장하고 연결</button>
+<div id="status">상태 확인 중…</div>
+<script src="popup.js"></script>
+</body>
+</html>

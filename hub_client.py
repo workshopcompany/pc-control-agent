@@ -611,6 +611,23 @@ def _ok_message(request: CommandRequest, data: dict) -> str:
         return "매크로 완료: %d/%d단계, verify 통과 (execution_id %s)" % (
             data.get("completed_steps", 0), data.get("step_count", 0),
             data.get("execution_id"))
+    if request.command == "browser_status":
+        profiles = data.get("connected_profiles") or []
+        return "브라우저 브리지: %s" % (
+            ", ".join(p.get("profile", "?") for p in profiles)
+            if profiles else "연결된 확장 없음")
+    if request.command == "browser_snapshot":
+        return "페이지 스냅샷: %s (요소 %d개, ref 90초 유효)" % (
+            data.get("title") or data.get("url") or "?",
+            data.get("returned", 0))
+    if request.command == "browser_click":
+        return "브라우저 클릭: %s" % (data.get("clicked") or "?")
+    if request.command == "browser_type":
+        return "브라우저 입력: %s" % (data.get("typed_into") or "?")
+    if request.command in ("browser_navigate", "browser_new_tab"):
+        return "브라우저 이동: %s" % (data.get("url") or "?")
+    if request.command.startswith("browser_"):
+        return "브라우저 %s 완료" % request.command
     return "완료"
 
 
