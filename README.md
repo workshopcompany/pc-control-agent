@@ -1,5 +1,11 @@
 # AI Assistants That Talk to Each Other — and Operate Your PC
 
+<p align="center">
+  <img src="./assets/jarvis.jpg" width="200" alt="Jarvis, the AI assistant"/>
+</p>
+
+Meet **Jarvis** — the AI assistant that operates your PC through this system. You send a command, Jarvis carries it out: reading files, clicking through a workflow, running approved programs. It does nothing until you let it.
+
 One person, several AI assistants, each living in a different app —
 and a Windows PC they can operate together, with the owner always in
 control.
